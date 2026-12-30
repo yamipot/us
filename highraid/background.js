@@ -49,7 +49,7 @@ const DEFAULT_CSS = `.hr-box {
 
 const DEFAULT_LOCAL_SETTINGS = {
   enabled: true,
-  unifiedControl: true,
+  unifiedControl: false,
   port: DEFAULT_PORT,
   customCss: "",
   bpMode: "prefer",
@@ -546,7 +546,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       localSettings.port = Number(changes.port.newValue) || DEFAULT_PORT;
       reconnectNeeded = true;
     } else if (key === "unifiedControl") {
-      localSettings.unifiedControl = changes.unifiedControl.newValue !== false;
+      localSettings.unifiedControl = Boolean(changes.unifiedControl.newValue);
       reconnectNeeded = true;
     } else {
       localSettings[key] = changes[key].newValue;

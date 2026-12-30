@@ -56,7 +56,7 @@
 
   const DEFAULT_SETTINGS = {
     enabled: true,
-    unifiedControl: true,
+    unifiedControl: false,
     port: DEFAULT_PORT,
     customCss: "",
     bpMode: "prefer",       // "ignore" | "prefer" | "only"

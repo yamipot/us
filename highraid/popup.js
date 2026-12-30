@@ -107,7 +107,7 @@
 
   function syncUnifiedVisibility() {
     if (isControlHost) return;
-    const unified = state.unifiedControl !== false;
+    const unified = Boolean(state.unifiedControl);
     els.unifiedControl.checked = unified;
     els.localConfigWrap.hidden = unified;
     els.cssSettingsWrap.hidden = unified;
