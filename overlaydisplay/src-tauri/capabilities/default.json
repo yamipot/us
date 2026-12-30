@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for overlay windows",
-  "windows": ["overlay-*"],
+  "description": "Default capability for overlay and control windows",
+  "windows": ["overlay-*", "control"],
   "permissions": [
     "core:default"
   ]

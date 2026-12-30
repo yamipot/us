@@ -15,135 +15,147 @@
         <span id="status-text">Checking</span>
       </button>
     </div>
-    <label class="switch" aria-label="Enable HighRaid">
+    <label id="global-enabled-wrap" class="switch" aria-label="Enable HighRaid">
       <input id="global-enabled" type="checkbox" />
       <span class="slider"></span>
     </label>
   </header>
 
   <main>
-    <section class="card global-card">
-      <div class="control-row">
-        <span class="control-label">BP-</span>
-        <div class="segmented" id="bp-mode-group" role="radiogroup" aria-label="Reduced BP mode">
-          <button type="button" class="seg-btn" data-bp-mode="ignore">Ignore</button>
-          <button type="button" class="seg-btn" data-bp-mode="prefer">Prefer</button>
-          <button type="button" class="seg-btn" data-bp-mode="only">Only</button>
-        </div>
-      </div>
-
-      <div class="control-row">
-        <span class="control-label">Congest</span>
-        <div class="segmented" id="congestion-group" role="radiogroup" aria-label="Global congestion">
-          <button type="button" class="seg-btn" data-congestion="low">Low</button>
-          <button type="button" class="seg-btn" data-congestion="medium">Med</button>
-          <button type="button" class="seg-btn" data-congestion="high">High</button>
-        </div>
-      </div>
-
-      <div class="control-row">
-        <span class="control-label">Bias</span>
-        <div class="segmented" id="bias-group" role="radiogroup" aria-label="Scoring bias">
-          <button type="button" class="seg-btn" data-bias="honors">Honors</button>
-          <button type="button" class="seg-btn" data-bias="balanced">Balanced</button>
-          <button type="button" class="seg-btn" data-bias="antiStall">Anti-Stall</button>
-        </div>
+    <section id="unified-card" class="card unified-card">
+      <div class="unified-row">
+        <span class="unified-label">Unified Control</span>
+        <label class="switch" aria-label="Unified Control">
+          <input id="unified-control" type="checkbox" checked />
+          <span class="slider"></span>
+        </label>
       </div>
     </section>
 
-    <section class="section">
-      <div class="section-head">
-        <h2>Rules</h2>
-        <div class="head-actions">
-          <button id="edit-json-btn" class="btn-secondary" type="button">JSON</button>
-          <button id="add-rule-btn" class="btn-primary" type="button">+ Add Rule</button>
+    <div id="local-config-wrap" class="config-stack">
+      <section id="global-card" class="card global-card">
+        <div class="control-row">
+          <span class="control-label">BP-</span>
+          <div class="segmented" id="bp-mode-group" role="radiogroup" aria-label="Reduced BP mode">
+            <button type="button" class="seg-btn" data-bp-mode="ignore">Ignore</button>
+            <button type="button" class="seg-btn" data-bp-mode="prefer">Prefer</button>
+            <button type="button" class="seg-btn" data-bp-mode="only">Only</button>
+          </div>
         </div>
-      </div>
 
-      <div id="rules-list" class="rules-list"></div>
-      <div id="empty-state" class="empty-state" hidden>No rules yet</div>
-    </section>
-
-    <form id="rule-form" class="card form-card" hidden>
-      <div class="form-title">
-        <span id="form-heading">New Rule</span>
-        <button id="cancel-rule-btn" class="btn-ghost" type="button">Cancel</button>
-      </div>
-
-      <label class="field">
-        <span>Rule Name</span>
-        <input id="r-name" type="text" placeholder="e.g. Siete HL / Default" />
-      </label>
-
-      <label class="field">
-        <span>Boss Filter</span>
-        <input id="r-boss" type="text" placeholder="Keyword or /regex/ (empty = all)" />
-      </label>
-
-      <div class="field-row">
-        <label class="field">
-          <span>My Speed</span>
-          <select id="r-speed">
-            <option value="slow">Slow</option>
-            <option value="medium" selected>Medium</option>
-            <option value="fast">Fast</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Congestion</span>
-          <select id="r-congestion">
-            <option value="global" selected>Global</option>
-            <option value="low">Low (Fast)</option>
-            <option value="medium">Medium</option>
-            <option value="high">High (Slow)</option>
-          </select>
-        </label>
-      </div>
-
-      <div class="field-row">
-        <label class="field">
-          <span>Line HP %</span>
-          <input id="r-hp-needed" type="number" min="0" max="100" step="1" placeholder="Auto" />
-        </label>
-        <label class="field">
-          <span>Lock HP %</span>
-          <input id="r-lock-hp" type="number" min="0" max="99" step="1" placeholder="0" />
-        </label>
-      </div>
-
-      <div class="inline-controls">
-        <label class="checkbox-label">
-          <input id="r-blue-chest" type="checkbox" checked />
-          <span>Blue chest</span>
-        </label>
-        <label class="checkbox-label">
-          <input id="r-carry" type="checkbox" />
-          <span>Can carry</span>
-        </label>
-      </div>
-
-      <div class="form-actions">
-        <button class="btn-primary full" type="submit">Save Rule</button>
-      </div>
-    </form>
-
-    <section id="json-panel" class="card form-card" hidden>
-      <div class="form-title">
-        <span>Config JSON</span>
-        <div class="head-actions">
-          <button id="copy-json-btn" class="btn-ghost" type="button">Copy</button>
-          <button id="cancel-json-btn" class="btn-ghost" type="button">Cancel</button>
+        <div class="control-row">
+          <span class="control-label">Congest</span>
+          <div class="segmented" id="congestion-group" role="radiogroup" aria-label="Global congestion">
+            <button type="button" class="seg-btn" data-congestion="low">Low</button>
+            <button type="button" class="seg-btn" data-congestion="medium">Med</button>
+            <button type="button" class="seg-btn" data-congestion="high">High</button>
+          </div>
         </div>
-      </div>
-      <textarea id="json-input" class="code-textarea" rows="12" spellcheck="false"></textarea>
-      <div id="json-error" class="error-text" hidden></div>
-      <button id="save-json-btn" class="btn-primary full" type="button">Save JSON</button>
-    </section>
 
-    <details class="section settings-details">
-      <summary>Connection &amp; Style</summary>
+        <div class="control-row">
+          <span class="control-label">Bias</span>
+          <div class="segmented" id="bias-group" role="radiogroup" aria-label="Scoring bias">
+            <button type="button" class="seg-btn" data-bias="honors">Honors</button>
+            <button type="button" class="seg-btn" data-bias="balanced">Balanced</button>
+            <button type="button" class="seg-btn" data-bias="antiStall">Anti-Stall</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="rules-section" class="section">
+        <div class="section-head">
+          <h2>Rules</h2>
+          <div class="head-actions">
+            <button id="edit-json-btn" class="btn-secondary" type="button">JSON</button>
+            <button id="add-rule-btn" class="btn-primary" type="button">+ Add Rule</button>
+          </div>
+        </div>
+
+        <div id="rules-list" class="rules-list"></div>
+        <div id="empty-state" class="empty-state" hidden>No rules yet</div>
+      </section>
+
+      <form id="rule-form" class="card form-card" hidden>
+        <div class="form-title">
+          <span id="form-heading">New Rule</span>
+          <button id="cancel-rule-btn" class="btn-ghost" type="button">Cancel</button>
+        </div>
+
+        <label class="field">
+          <span>Rule Name</span>
+          <input id="r-name" type="text" placeholder="e.g. Siete HL / Default" />
+        </label>
+
+        <label class="field">
+          <span>Boss Filter</span>
+          <input id="r-boss" type="text" placeholder="Keyword or /regex/ (empty = all)" />
+        </label>
+
+        <div class="field-row">
+          <label class="field">
+            <span>My Speed</span>
+            <select id="r-speed">
+              <option value="slow">Slow</option>
+              <option value="medium" selected>Medium</option>
+              <option value="fast">Fast</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Congestion</span>
+            <select id="r-congestion">
+              <option value="global" selected>Global</option>
+              <option value="low">Low (Fast)</option>
+              <option value="medium">Medium</option>
+              <option value="high">High (Slow)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="field-row">
+          <label class="field">
+            <span>Line HP %</span>
+            <input id="r-hp-needed" type="number" min="0" max="100" step="1" placeholder="Auto" />
+          </label>
+          <label class="field">
+            <span>Lock HP %</span>
+            <input id="r-lock-hp" type="number" min="0" max="99" step="1" placeholder="0" />
+          </label>
+        </div>
+
+        <div class="inline-controls">
+          <label class="checkbox-label">
+            <input id="r-blue-chest" type="checkbox" checked />
+            <span>Blue chest</span>
+          </label>
+          <label class="checkbox-label">
+            <input id="r-carry" type="checkbox" />
+            <span>Can carry</span>
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button class="btn-primary full" type="submit">Save Rule</button>
+        </div>
+      </form>
+
+      <section id="json-panel" class="card form-card" hidden>
+        <div class="form-title">
+          <span>Config JSON</span>
+          <div class="head-actions">
+            <button id="copy-json-btn" class="btn-ghost" type="button">Copy</button>
+            <button id="cancel-json-btn" class="btn-ghost" type="button">Cancel</button>
+          </div>
+        </div>
+        <textarea id="json-input" class="code-textarea" rows="12" spellcheck="false"></textarea>
+        <div id="json-error" class="error-text" hidden></div>
+        <button id="save-json-btn" class="btn-primary full" type="button">Save JSON</button>
+      </section>
+    </div>
+
+    <details id="settings-details" class="section settings-details">
+      <summary id="settings-summary">Connection &amp; Style</summary>
       <div class="card settings-card">
-        <label class="field">
+        <label id="port-field" class="field">
           <span>OverlayDisplay Port</span>
           <div class="port-row">
             <input id="s-port" type="number" min="1024" max="65535" step="1" />
@@ -151,14 +163,16 @@
           </div>
         </label>
 
-        <label class="field">
-          <div class="css-head">
-            <span>Highlight CSS</span>
-            <button id="reset-css-btn" class="btn-ghost" type="button">Reset</button>
-          </div>
-          <textarea id="s-css" rows="6" spellcheck="false" placeholder="Leave empty for default .hr-box / .hr-score / .hr-star style"></textarea>
-        </label>
-        <button id="save-css-btn" class="btn-secondary full" type="button">Save CSS</button>
+        <div id="css-settings-wrap" class="config-stack">
+          <label class="field">
+            <div class="css-head">
+              <span>Highlight CSS</span>
+              <button id="reset-css-btn" class="btn-ghost" type="button">Reset</button>
+            </div>
+            <textarea id="s-css" rows="6" spellcheck="false" placeholder="Leave empty for default .hr-box / .hr-score / .hr-star style"></textarea>
+          </label>
+          <button id="save-css-btn" class="btn-secondary full" type="button">Save CSS</button>
+        </div>
       </div>
     </details>
   </main>

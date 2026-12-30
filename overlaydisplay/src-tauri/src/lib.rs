@@ -11,12 +11,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::sync::Notify;
 
-use crate::protocol::{ClientMessage, FrontendLayer, FrontendSnapshot, TargetInfo, ViewportInfo};
+use crate::protocol::{
+    ClientMessage, ControlPanelState, FrontendLayer, FrontendSnapshot, ServerMessage, TargetInfo,
+    ViewportInfo,
+};
 use crate::server::{run_ws_server, ServerEvent};
 use crate::win32::{
     configure_click_through, find_target_placement, hide_overlay, refresh_owner_viewport,
@@ -25,6 +28,7 @@ use crate::win32::{
 
 const DEFAULT_PORT: u16 = 17320;
 const CONFIG_FILE_NAME: &str = "overlaydisplay.json";
+const CONTROL_LABEL: &str = "control";
 
 fn default_port() -> u16 {
     DEFAULT_PORT
@@ -114,9 +118,18 @@ struct StoredLayer {
     nodes: Vec<Value>,
 }
 
+#[derive(Clone, Debug)]
+struct RegisteredControl {
+    namespace: String,
+    title: String,
+    html: String,
+}
+
 #[derive(Default)]
 struct ConnState {
+    outgoing: Option<UnboundedSender<ServerMessage>>,
     layers: BTreeMap<String, StoredLayer>,
+    control: Option<RegisteredControl>,
     frontend_ready: bool,
     last_snapshot: Option<FrontendSnapshot>,
     current_owner: Option<isize>,
@@ -125,9 +138,139 @@ struct ConnState {
     active_target: Option<TargetInfo>,
 }
 
+struct ActiveControl {
+    namespace: String,
+    controller_conn_id: u64,
+    title: String,
+    html: String,
+    config: Value,
+}
+
 #[derive(Default)]
 struct SharedState {
     conns: BTreeMap<u64, ConnState>,
+    control: Option<ActiveControl>,
+}
+
+struct TrayMenuHandle {
+    control_item: MenuItem<tauri::Wry>,
+}
+
+fn current_control_panel_state(shared: &SharedState) -> ControlPanelState {
+    if let Some(ref ctrl) = shared.control {
+        ControlPanelState {
+            connected: true,
+            namespace: ctrl.namespace.clone(),
+            title: ctrl.title.clone(),
+            html: ctrl.html.clone(),
+            config: ctrl.config.clone(),
+        }
+    } else {
+        ControlPanelState {
+            connected: false,
+            namespace: String::new(),
+            title: String::new(),
+            html: String::new(),
+            config: Value::Null,
+        }
+    }
+}
+
+fn sync_tray_and_control_window(app: &AppHandle, shared: &Arc<Mutex<SharedState>>) {
+    let panel_state = {
+        let Ok(guard) = shared.lock() else {
+            return;
+        };
+        current_control_panel_state(&guard)
+    };
+
+    if let Some(tray_handle) = app.try_state::<TrayMenuHandle>() {
+        if panel_state.connected {
+            let label = if panel_state.title.is_empty() {
+                "Open Control".to_string()
+            } else {
+                format!("Open Control ({})", panel_state.title)
+            };
+            let _ = tray_handle.control_item.set_text(label);
+            let _ = tray_handle.control_item.set_enabled(true);
+        } else {
+            let _ = tray_handle.control_item.set_text("No Control");
+            let _ = tray_handle.control_item.set_enabled(false);
+        }
+    }
+
+    let _ = app.emit("control:state", &panel_state);
+
+    if !panel_state.connected {
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_handle.get_webview_window(CONTROL_LABEL) {
+                let _ = win.destroy();
+            }
+        });
+    }
+}
+
+fn broadcast_config_sync(shared: &SharedState) {
+    let Some(ref ctrl) = shared.control else {
+        return;
+    };
+    for (&conn_id, conn) in &shared.conns {
+        let matches_ns = conn
+            .control
+            .as_ref()
+            .map(|c| c.namespace == ctrl.namespace)
+            .unwrap_or(false);
+        if !matches_ns {
+            continue;
+        }
+        if let Some(ref tx) = conn.outgoing {
+            let _ = tx.send(ServerMessage::ConfigSync {
+                namespace: ctrl.namespace.clone(),
+                is_controller: conn_id == ctrl.controller_conn_id,
+                config: ctrl.config.clone(),
+            });
+        }
+    }
+}
+
+fn open_control_window(app: &AppHandle, shared: &Arc<Mutex<SharedState>>) {
+    let title = {
+        let Ok(guard) = shared.lock() else {
+            return;
+        };
+        let Some(ref ctrl) = guard.control else {
+            return;
+        };
+        if ctrl.title.is_empty() {
+            "Control".to_string()
+        } else {
+            format!("{} Control", ctrl.title)
+        }
+    };
+
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_handle.get_webview_window(CONTROL_LABEL) {
+            let _ = win.set_title(&title);
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            return;
+        }
+        let _ = WebviewWindowBuilder::new(
+            &app_handle,
+            CONTROL_LABEL,
+            WebviewUrl::App("control.html".into()),
+        )
+        .title(&title)
+        .inner_size(380.0, 620.0)
+        .min_inner_size(340.0, 420.0)
+        .resizable(true)
+        .decorations(true)
+        .visible(true)
+        .build();
+    });
 }
 
 #[tauri::command]
@@ -140,6 +283,41 @@ fn overlay_ready(
     let conn = guard.conns.get_mut(&conn_id)?;
     conn.frontend_ready = true;
     conn.last_snapshot.clone()
+}
+
+#[tauri::command]
+fn control_ready(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> ControlPanelState {
+    let Ok(guard) = state.lock() else {
+        return ControlPanelState {
+            connected: false,
+            namespace: String::new(),
+            title: String::new(),
+            html: String::new(),
+            config: Value::Null,
+        };
+    };
+    current_control_panel_state(&guard)
+}
+
+#[tauri::command]
+fn control_update_config(
+    app: AppHandle,
+    config: Value,
+    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
+) {
+    let shared = state.inner().clone();
+    {
+        let Ok(mut guard) = shared.lock() else {
+            return;
+        };
+        if let Some(ref mut ctrl) = guard.control {
+            ctrl.config = config;
+        } else {
+            return;
+        }
+        broadcast_config_sync(&guard);
+    }
+    sync_tray_and_control_window(&app, &shared);
 }
 
 fn build_snapshot(layers: &BTreeMap<String, StoredLayer>) -> (FrontendSnapshot, Option<TargetInfo>) {
@@ -316,7 +494,6 @@ fn destroy_connection_window(app: &AppHandle, conn_id: u64) {
     });
 }
 
-// Lightweight geometry poll: only touches the main thread when a tracked browser moves/resizes/minimizes.
 fn track_visible_windows(app: &AppHandle, shared: &Arc<Mutex<SharedState>>) -> bool {
     struct TrackItem {
         conn_id: u64,
@@ -407,7 +584,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(shared.clone())
-        .invoke_handler(tauri::generate_handler![overlay_ready])
+        .invoke_handler(tauri::generate_handler![
+            overlay_ready,
+            control_ready,
+            control_update_config
+        ])
         .setup(move |app| {
             let info = MenuItem::with_id(
                 app,
@@ -416,15 +597,32 @@ pub fn run() {
                 false,
                 None::<&str>,
             )?;
+            let control_item = MenuItem::with_id(app, "control", "No Control", false, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&info, &quit])?;
+            let menu = Menu::with_items(app, &[&info, &control_item, &quit])?;
 
+            app.manage(TrayMenuHandle {
+                control_item: control_item.clone(),
+            });
+
+            let shared_menu = shared_setup.clone();
+            let shared_click = shared_setup.clone();
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip(format!("OverlayDisplay — ws://127.0.0.1:{port}"))
-                .on_menu_event(|app, event| {
-                    if event.id().as_ref() == "quit" {
-                        app.exit(0);
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "control" => open_control_window(app, &shared_menu),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(move |tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        open_control_window(tray.app_handle(), &shared_click);
                     }
                 });
             if let Some(icon) = app.default_window_icon().cloned() {
@@ -445,64 +643,190 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = rx.recv().await {
                     match event {
-                        ServerEvent::Message { conn_id, message } => {
-                            let mut force_find = false;
+                        ServerEvent::Connected { conn_id, outgoing } => {
+                            if let Ok(mut guard) = shared_events.lock() {
+                                let conn = guard.conns.entry(conn_id).or_default();
+                                conn.outgoing = Some(outgoing);
+                            }
+                        }
+                        ServerEvent::Message { conn_id, message } => match message {
+                            ClientMessage::Render {
+                                layer_id,
+                                visible,
+                                target,
+                                css,
+                                nodes,
+                            } => {
+                                let mut force_find = false;
+                                {
+                                    let Ok(mut guard) = shared_events.lock() else {
+                                        continue;
+                                    };
+                                    let conn = guard.conns.entry(conn_id).or_default();
+                                    let prev_target = conn
+                                        .layers
+                                        .get(&layer_id)
+                                        .and_then(|l| l.target.clone());
+                                    if prev_target.as_ref().and_then(|t| t.title.as_ref())
+                                        != target.as_ref().and_then(|t| t.title.as_ref())
+                                        || prev_target
+                                            .as_ref()
+                                            .and_then(|t| t.window_rect.as_ref())
+                                            != target
+                                                .as_ref()
+                                                .and_then(|t| t.window_rect.as_ref())
+                                        || conn.current_owner.is_none()
+                                    {
+                                        force_find = true;
+                                    }
+                                    conn.layers.insert(
+                                        layer_id.clone(),
+                                        StoredLayer {
+                                            layer_id,
+                                            visible,
+                                            target,
+                                            css,
+                                            nodes,
+                                        },
+                                    );
+                                }
+
+                                if sync_connection(&app_events, &shared_events, conn_id, force_find)
+                                {
+                                    wake_events.notify_one();
+                                }
+                            }
+                            ClientMessage::Clear { layer_id } => {
+                                if let Ok(mut guard) = shared_events.lock() {
+                                    if let Some(conn) = guard.conns.get_mut(&conn_id) {
+                                        conn.layers.remove(&layer_id);
+                                    }
+                                }
+                                let _ = sync_connection(&app_events, &shared_events, conn_id, false);
+                            }
+                            ClientMessage::RegisterControl {
+                                namespace,
+                                title,
+                                html,
+                                config,
+                            } => {
+                                let mut control_changed = false;
+                                {
+                                    let Ok(mut guard) = shared_events.lock() else {
+                                        continue;
+                                    };
+                                    let conn = guard.conns.entry(conn_id).or_default();
+                                    conn.control = Some(RegisteredControl {
+                                        namespace: namespace.clone(),
+                                        title: title.clone(),
+                                        html: html.clone(),
+                                    });
+
+                                    match guard.control {
+                                        None => {
+                                            guard.control = Some(ActiveControl {
+                                                namespace: namespace.clone(),
+                                                controller_conn_id: conn_id,
+                                                title,
+                                                html,
+                                                config,
+                                            });
+                                            control_changed = true;
+                                        }
+                                        Some(ref mut ctrl) if ctrl.controller_conn_id == conn_id => {
+                                            ctrl.title = title;
+                                            ctrl.html = html;
+                                            ctrl.config = config;
+                                            control_changed = true;
+                                        }
+                                        Some(ref ctrl) if ctrl.namespace == namespace => {
+                                            // Secondary connection ignores its local config and adopts the primary's.
+                                        }
+                                        _ => {}
+                                    }
+                                    broadcast_config_sync(&guard);
+                                }
+                                if control_changed {
+                                    sync_tray_and_control_window(&app_events, &shared_events);
+                                }
+                            }
+                            ClientMessage::UpdateConfig { namespace, config } => {
+                                let mut updated = false;
+                                {
+                                    let Ok(mut guard) = shared_events.lock() else {
+                                        continue;
+                                    };
+                                    if let Some(ref mut ctrl) = guard.control {
+                                        if ctrl.namespace == namespace
+                                            && ctrl.controller_conn_id == conn_id
+                                        {
+                                            ctrl.config = config;
+                                            updated = true;
+                                            broadcast_config_sync(&guard);
+                                        }
+                                    }
+                                }
+                                if updated {
+                                    sync_tray_and_control_window(&app_events, &shared_events);
+                                }
+                            }
+                            ClientMessage::Ping { .. } => {}
+                        },
+                        ServerEvent::Disconnected { conn_id } => {
+                            let mut control_changed = false;
                             {
                                 let Ok(mut guard) = shared_events.lock() else {
                                     continue;
                                 };
-                                let conn = guard.conns.entry(conn_id).or_default();
-                                match message {
-                                    ClientMessage::Render {
-                                        layer_id,
-                                        visible,
-                                        target,
-                                        css,
-                                        nodes,
-                                    } => {
-                                        let prev_target = conn
-                                            .layers
-                                            .get(&layer_id)
-                                            .and_then(|l| l.target.clone());
-                                        if prev_target.as_ref().and_then(|t| t.title.as_ref())
-                                            != target.as_ref().and_then(|t| t.title.as_ref())
-                                            || prev_target
-                                                .as_ref()
-                                                .and_then(|t| t.window_rect.as_ref())
-                                                != target
-                                                    .as_ref()
-                                                    .and_then(|t| t.window_rect.as_ref())
-                                            || conn.current_owner.is_none()
-                                        {
-                                            force_find = true;
-                                        }
-                                        conn.layers.insert(
-                                            layer_id.clone(),
-                                            StoredLayer {
-                                                layer_id,
-                                                visible,
-                                                target,
-                                                css,
-                                                nodes,
-                                            },
-                                        );
+                                guard.conns.remove(&conn_id);
+
+                                let lost_controller = guard
+                                    .control
+                                    .as_ref()
+                                    .map(|c| c.controller_conn_id == conn_id)
+                                    .unwrap_or(false);
+                                if lost_controller {
+                                    let prev_ns = guard
+                                        .control
+                                        .as_ref()
+                                        .map(|c| c.namespace.clone())
+                                        .unwrap_or_default();
+                                    let prev_cfg = guard
+                                        .control
+                                        .as_ref()
+                                        .map(|c| c.config.clone())
+                                        .unwrap_or(Value::Null);
+
+                                    // Hand over control to the next remaining connection in the same namespace,
+                                    // preserving the active config.
+                                    let replacement = guard
+                                        .conns
+                                        .iter()
+                                        .find_map(|(&cid, c)| {
+                                            c.control.as_ref().and_then(|reg| {
+                                                (reg.namespace == prev_ns).then(|| (cid, reg.clone()))
+                                            })
+                                        });
+
+                                    if let Some((next_cid, reg)) = replacement {
+                                        guard.control = Some(ActiveControl {
+                                            namespace: reg.namespace,
+                                            controller_conn_id: next_cid,
+                                            title: reg.title,
+                                            html: reg.html,
+                                            config: prev_cfg,
+                                        });
+                                        broadcast_config_sync(&guard);
+                                    } else {
+                                        guard.control = None;
                                     }
-                                    ClientMessage::Clear { layer_id } => {
-                                        conn.layers.remove(&layer_id);
-                                    }
-                                    ClientMessage::Ping { .. } => continue,
+                                    control_changed = true;
                                 }
                             }
-
-                            if sync_connection(&app_events, &shared_events, conn_id, force_find) {
-                                wake_events.notify_one();
-                            }
-                        }
-                        ServerEvent::Disconnected { conn_id } => {
-                            if let Ok(mut guard) = shared_events.lock() {
-                                guard.conns.remove(&conn_id);
-                            }
                             destroy_connection_window(&app_events, conn_id);
+                            if control_changed {
+                                sync_tray_and_control_window(&app_events, &shared_events);
+                            }
                         }
                     }
                 }

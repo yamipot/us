@@ -55,6 +55,17 @@ pub enum ClientMessage {
         #[serde(rename = "layerId")]
         layer_id: String,
     },
+    RegisterControl {
+        namespace: String,
+        #[serde(default)]
+        title: String,
+        html: String,
+        config: Value,
+    },
+    UpdateConfig {
+        namespace: String,
+        config: Value,
+    },
     Ping {
         #[serde(default)]
         ts: Option<u64>,
@@ -71,6 +82,12 @@ pub enum ServerMessage {
     Pong {
         #[serde(skip_serializing_if = "Option::is_none")]
         ts: Option<u64>,
+    },
+    ConfigSync {
+        namespace: String,
+        #[serde(rename = "isController")]
+        is_controller: bool,
+        config: Value,
     },
     Error {
         message: String,
@@ -91,4 +108,14 @@ pub struct FrontendLayer {
 #[serde(rename_all = "camelCase")]
 pub struct FrontendSnapshot {
     pub layers: Vec<FrontendLayer>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlPanelState {
+    pub connected: bool,
+    pub namespace: String,
+    pub title: String,
+    pub html: String,
+    pub config: Value,
 }

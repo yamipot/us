@@ -2,13 +2,18 @@
   const M = globalThis.HighRaidMatcher;
   if (!M) return;
 
-  let settings = { ...M.DEFAULT_SETTINGS };
+  let localSettings = { ...M.DEFAULT_SETTINGS };
+  let remoteConfig = null;
   let port = null;
   let reconnectTimer = null;
   let rafId = 0;
   let observer = null;
   let tickTimer = null;
   let lastPayloadKey = "";
+
+  function activeSettings() {
+    return remoteConfig ? { ...localSettings, ...remoteConfig } : localSettings;
+  }
 
   function isAssistPage() {
     return location.hash.startsWith("#quest/assist");
@@ -50,6 +55,7 @@
   }
 
   function collectSnapshot() {
+    const settings = activeSettings();
     if (!settings.enabled || !isAssistPage() || document.hidden || hasBlockingPopup()) {
       return { active: false, items: [], viewport: null, ruleCounts: {}, totalMatched: 0 };
     }
@@ -127,8 +133,9 @@
       const next = chrome.runtime.connect({ name: "highraid-page" });
       next.onDisconnect.addListener(() => {
         if (port === next) port = null;
+        remoteConfig = null;
         lastPayloadKey = "";
-        if (settings.enabled && isAssistPage() && !document.hidden) {
+        if (isAssistPage() && !document.hidden) {
           scheduleReconnect();
         }
       });
@@ -136,6 +143,10 @@
         if (msg?.type === "resync") {
           lastPayloadKey = "";
           scheduleSync();
+        } else if (msg?.type === "configUpdate") {
+          remoteConfig = msg.config || null;
+          lastPayloadKey = "";
+          updateWatchers();
         }
       });
       port = next;
@@ -149,7 +160,7 @@
     if (reconnectTimer !== null) return;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      if (settings.enabled && isAssistPage() && !document.hidden) {
+      if (isAssistPage() && !document.hidden) {
         ensurePort();
         lastPayloadKey = "";
         scheduleSync();
@@ -182,6 +193,7 @@
   }
 
   function updateWatchers() {
+    const settings = activeSettings();
     const shouldWatch = settings.enabled && isAssistPage() && !document.hidden;
     if (shouldWatch) {
       if (!observer && document.body) {
@@ -214,11 +226,11 @@
     let changed = false;
     for (const key of ["enabled", "bpMode", "congestion", "bias", "rules"]) {
       if (changes[key]) {
-        settings[key] = changes[key].newValue;
+        localSettings[key] = changes[key].newValue;
         changed = true;
       }
     }
-    if (changed) {
+    if (changed && !remoteConfig) {
       lastPayloadKey = "";
       updateWatchers();
     }
@@ -255,7 +267,8 @@
   });
 
   chrome.storage.local.get(M.DEFAULT_SETTINGS).then((stored) => {
-    settings = { ...M.DEFAULT_SETTINGS, ...stored };
+    localSettings = { ...M.DEFAULT_SETTINGS, ...stored };
+    ensurePort();
     updateWatchers();
   });
 })();

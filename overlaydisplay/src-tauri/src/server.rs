@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 use crate::protocol::{ClientMessage, ServerMessage};
@@ -10,6 +10,10 @@ use crate::protocol::{ClientMessage, ServerMessage};
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 pub enum ServerEvent {
+    Connected {
+        conn_id: u64,
+        outgoing: UnboundedSender<ServerMessage>,
+    },
     Message {
         conn_id: u64,
         message: ClientMessage,
@@ -43,15 +47,34 @@ async fn handle_client(conn_id: u64, stream: TcpStream, tx: UnboundedSender<Serv
         return;
     };
     let (mut writer, mut reader) = ws.split();
+    let (out_tx, mut out_rx) = unbounded_channel::<ServerMessage>();
+
+    if tx
+        .send(ServerEvent::Connected {
+            conn_id,
+            outgoing: out_tx.clone(),
+        })
+        .is_err()
+    {
+        return;
+    }
+
+    let write_task = tauri::async_runtime::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if let Ok(text) = serde_json::to_string(&msg) {
+                if writer.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
 
     while let Some(Ok(frame)) = reader.next().await {
         match frame {
             Message::Text(text) => match serde_json::from_str::<ClientMessage>(&text) {
                 Ok(ClientMessage::Ping { ts }) => {
-                    if let Ok(reply) = serde_json::to_string(&ServerMessage::Pong { ts }) {
-                        if writer.send(Message::Text(reply.into())).await.is_err() {
-                            break;
-                        }
+                    if out_tx.send(ServerMessage::Pong { ts }).is_err() {
+                        break;
                     }
                 }
                 Ok(msg) => {
@@ -66,22 +89,16 @@ async fn handle_client(conn_id: u64, stream: TcpStream, tx: UnboundedSender<Serv
                     }
                 }
                 Err(err) => {
-                    if let Ok(reply) = serde_json::to_string(&ServerMessage::Error {
+                    let _ = out_tx.send(ServerMessage::Error {
                         message: format!("Invalid message: {err}"),
-                    }) {
-                        let _ = writer.send(Message::Text(reply.into())).await;
-                    }
+                    });
                 }
             },
-            Message::Ping(payload) => {
-                if writer.send(Message::Pong(payload)).await.is_err() {
-                    break;
-                }
-            }
             Message::Close(_) => break,
             _ => {}
         }
     }
 
+    write_task.abort();
     let _ = tx.send(ServerEvent::Disconnected { conn_id });
 }

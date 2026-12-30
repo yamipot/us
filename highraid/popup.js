@@ -1,10 +1,15 @@
 (() => {
   const M = globalThis.HighRaidMatcher;
+  const isControlHost = typeof chrome === "undefined" || !chrome?.storage?.local;
 
   const els = {
     statusPill: document.getElementById("status-pill"),
     statusText: document.getElementById("status-text"),
+    globalEnabledWrap: document.getElementById("global-enabled-wrap"),
     globalEnabled: document.getElementById("global-enabled"),
+    unifiedCard: document.getElementById("unified-card"),
+    unifiedControl: document.getElementById("unified-control"),
+    localConfigWrap: document.getElementById("local-config-wrap"),
     bpModeGroup: document.getElementById("bp-mode-group"),
     congestionGroup: document.getElementById("congestion-group"),
     biasGroup: document.getElementById("bias-group"),
@@ -29,6 +34,9 @@
     copyJsonBtn: document.getElementById("copy-json-btn"),
     cancelJsonBtn: document.getElementById("cancel-json-btn"),
     saveJsonBtn: document.getElementById("save-json-btn"),
+    settingsSummary: document.getElementById("settings-summary"),
+    portField: document.getElementById("port-field"),
+    cssSettingsWrap: document.getElementById("css-settings-wrap"),
     sPort: document.getElementById("s-port"),
     savePortBtn: document.getElementById("save-port-btn"),
     sCss: document.getElementById("s-css"),
@@ -40,8 +48,29 @@
   let editingRuleId = null;
   let liveCounts = {};
 
+  if (isControlHost) {
+    document.body.classList.add("control-host");
+    els.unifiedCard.hidden = true;
+    els.portField.hidden = true;
+    els.settingsSummary.textContent = "Highlight Style";
+    els.statusPill.className = "status-pill connected";
+    els.statusText.textContent = "Unified Control";
+    els.statusPill.disabled = true;
+  }
+
   function capitalize(str) {
     return str ? str[0].toUpperCase() + str.slice(1) : "";
+  }
+
+  function portableConfig(src) {
+    return {
+      enabled: src.enabled !== false,
+      customCss: typeof src.customCss === "string" ? src.customCss : "",
+      bpMode: src.bpMode || "prefer",
+      congestion: src.congestion || "medium",
+      bias: src.bias || "balanced",
+      rules: Array.isArray(src.rules) ? src.rules : [],
+    };
   }
 
   function buildRuleTags(rule) {
@@ -69,7 +98,22 @@
 
   function saveState(patch) {
     state = { ...state, ...patch };
+    if (isControlHost) {
+      window.parent.postMessage({ type: "updateConfig", config: portableConfig(state) }, "*");
+      return Promise.resolve();
+    }
     return chrome.storage.local.set(patch);
+  }
+
+  function syncUnifiedVisibility() {
+    if (isControlHost) return;
+    const unified = state.unifiedControl !== false;
+    els.unifiedControl.checked = unified;
+    els.localConfigWrap.hidden = unified;
+    els.cssSettingsWrap.hidden = unified;
+    els.globalEnabledWrap.hidden = unified;
+    els.settingsSummary.textContent = unified ? "Connection" : "Connection & Style";
+    if (unified) closeAllEditors();
   }
 
   function closeAllEditors() {
@@ -96,6 +140,7 @@
     syncSegmented(els.bpModeGroup, "bp-mode", state.bpMode || "prefer");
     syncSegmented(els.congestionGroup, "congestion", state.congestion || "medium");
     syncSegmented(els.biasGroup, "bias", state.bias || "balanced");
+    syncUnifiedVisibility();
   }
 
   function renderRules() {
@@ -117,13 +162,16 @@
       name.className = "rule-name";
       name.textContent = ruleDisplayName(rule, index);
 
-      const count = Number(liveCounts[rule.id]) || 0;
-      const badge = document.createElement("span");
-      badge.className = `match-badge${count > 0 ? " has-matches" : ""}`;
-      badge.dataset.ruleCount = rule.id;
-      badge.textContent = String(count);
+      header.append(name);
 
-      header.append(name, badge);
+      if (!isControlHost) {
+        const count = Number(liveCounts[rule.id]) || 0;
+        const badge = document.createElement("span");
+        badge.className = `match-badge${count > 0 ? " has-matches" : ""}`;
+        badge.dataset.ruleCount = rule.id;
+        badge.textContent = String(count);
+        header.append(badge);
+      }
 
       const tagsWrap = document.createElement("div");
       tagsWrap.className = "rule-tags";
@@ -149,7 +197,7 @@
         const next = rules.map((r) => (r.id === rule.id ? { ...r, enabled: toggleInput.checked } : r));
         void saveState({ rules: next }).then(() => {
           renderRules();
-          setTimeout(refreshStatus, 200);
+          if (!isControlHost) setTimeout(refreshStatus, 200);
         });
       });
       const slider = document.createElement("span");
@@ -168,7 +216,7 @@
         [next[index - 1], next[index]] = [next[index], next[index - 1]];
         void saveState({ rules: next }).then(() => {
           renderRules();
-          setTimeout(refreshStatus, 200);
+          if (!isControlHost) setTimeout(refreshStatus, 200);
         });
       });
 
@@ -189,7 +237,7 @@
         if (editingRuleId === rule.id) closeAllEditors();
         void saveState({ rules: next }).then(() => {
           renderRules();
-          setTimeout(refreshStatus, 200);
+          if (!isControlHost) setTimeout(refreshStatus, 200);
         });
       });
 
@@ -232,29 +280,31 @@
   }
 
   function renderStatus(info) {
+    if (isControlHost) return;
     const status = info?.status || "disconnected";
     els.statusPill.className = `status-pill ${status}`;
     if (status === "connected") {
+      const roleTag = info.role === "follower"
+        ? "Synced"
+        : info.role === "controller"
+          ? "Primary"
+          : "Connected";
       const suffix = info.assistActive ? ` · ${info.matchedCount}` : "";
-      els.statusText.textContent = `Connected${suffix}`;
+      els.statusText.textContent = `${roleTag}${suffix}`;
     } else if (status === "connecting") {
       els.statusText.textContent = "Connecting";
     } else {
       els.statusText.textContent = `Offline :${info?.port || state.port}`;
     }
+
     if (info && typeof info.ruleCounts === "object") {
       liveCounts = info.ruleCounts;
       updateCountBadges();
     }
   }
 
-  chrome.runtime.onMessage.addListener((message) => {
-    if (message?.type === "statusUpdate") {
-      renderStatus(message);
-    }
-  });
-
   function refreshStatus() {
+    if (isControlHost) return;
     chrome.runtime.sendMessage({ type: "getStatus" }).then(renderStatus).catch(() => {
       renderStatus({ status: "disconnected", port: state.port });
     });
@@ -267,13 +317,23 @@
       if (!value || state[stateKey] === value) return;
       void saveState({ [stateKey]: value }).then(() => {
         syncSettingsInputs();
-        setTimeout(refreshStatus, 200);
+        if (!isControlHost) setTimeout(refreshStatus, 200);
       });
     });
   }
 
   els.globalEnabled.addEventListener("change", () => {
-    void saveState({ enabled: els.globalEnabled.checked }).then(refreshStatus);
+    void saveState({ enabled: els.globalEnabled.checked }).then(() => {
+      if (!isControlHost) refreshStatus();
+    });
+  });
+
+  els.unifiedControl.addEventListener("change", () => {
+    if (isControlHost) return;
+    void saveState({ unifiedControl: els.unifiedControl.checked }).then(() => {
+      syncUnifiedVisibility();
+      setTimeout(refreshStatus, 350);
+    });
   });
 
   bindSegmented(els.bpModeGroup, "bp-mode", "bpMode");
@@ -281,6 +341,7 @@
   bindSegmented(els.biasGroup, "bias", "bias");
 
   els.statusPill.addEventListener("click", () => {
+    if (isControlHost) return;
     renderStatus({ status: "connecting", port: state.port });
     chrome.runtime.sendMessage({ type: "reconnect" }).then(() => {
       setTimeout(refreshStatus, 250);
@@ -301,22 +362,30 @@
   els.cancelJsonBtn.addEventListener("click", closeAllEditors);
 
   els.copyJsonBtn.addEventListener("click", () => {
-    navigator.clipboard.writeText(els.jsonInput.value).then(() => {
+    const text = els.jsonInput.value;
+    const markCopied = () => {
       els.copyJsonBtn.textContent = "Copied";
       setTimeout(() => {
         els.copyJsonBtn.textContent = "Copy";
       }, 1200);
-    }).catch(() => {});
+    };
+    if (isControlHost) {
+      window.parent.postMessage({ type: "copyText", text }, "*");
+      markCopied();
+      return;
+    }
+    navigator.clipboard.writeText(text).then(markCopied).catch(() => {});
   });
 
   els.saveJsonBtn.addEventListener("click", () => {
     try {
       const patch = M.parseConfigJson(els.jsonInput.value);
+      if (isControlHost) delete patch.port;
       void saveState(patch).then(() => {
         syncSettingsInputs();
         renderRules();
         closeAllEditors();
-        setTimeout(refreshStatus, 250);
+        if (!isControlHost) setTimeout(refreshStatus, 250);
       });
     } catch (err) {
       els.jsonError.textContent = err.message;
@@ -349,11 +418,12 @@
     void saveState({ rules: next }).then(() => {
       closeAllEditors();
       renderRules();
-      setTimeout(refreshStatus, 200);
+      if (!isControlHost) setTimeout(refreshStatus, 200);
     });
   });
 
   els.savePortBtn.addEventListener("click", () => {
+    if (isControlHost) return;
     const port = Number(els.sPort.value);
     if (!Number.isInteger(port) || port < 1024 || port > 65535) return;
     void saveState({ port }).then(() => setTimeout(refreshStatus, 300));
@@ -368,10 +438,28 @@
     void saveState({ customCss: "" });
   });
 
-  chrome.storage.local.get(M.DEFAULT_SETTINGS).then((stored) => {
-    state = { ...M.DEFAULT_SETTINGS, ...stored };
-    syncSettingsInputs();
-    renderRules();
-    refreshStatus();
-  });
+  if (isControlHost) {
+    window.addEventListener("message", (event) => {
+      const data = event.data;
+      if (!data || data.source !== "overlaydisplay") return;
+      if ((data.type === "init" || data.type === "configSync") && data.config && typeof data.config === "object") {
+        state = { ...M.DEFAULT_SETTINGS, ...data.config };
+        syncSettingsInputs();
+        renderRules();
+      }
+    });
+  } else {
+    chrome.runtime.onMessage.addListener((message) => {
+      if (message?.type === "statusUpdate") {
+        renderStatus(message);
+      }
+    });
+
+    chrome.storage.local.get(M.DEFAULT_SETTINGS).then((stored) => {
+      state = { ...M.DEFAULT_SETTINGS, ...stored };
+      syncSettingsInputs();
+      renderRules();
+      refreshStatus();
+    });
+  }
 })();
