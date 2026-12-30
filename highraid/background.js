@@ -1,0 +1,378 @@
+const LAYER_ID = "highraid";
+const DEFAULT_PORT = 17320;
+const DEFAULT_CSS = `.hr-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 3px solid var(--hr-color, #ff3b30);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--hr-color, #ff3b30) 14%, transparent);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.5),
+    0 0 14px color-mix(in srgb, var(--hr-color, #ff3b30) 55%, transparent);
+  pointer-events: none;
+}`;
+
+let settings = {
+  enabled: true,
+  port: DEFAULT_PORT,
+  customCss: "",
+};
+
+const settingsReady = chrome.storage.local.get(settings).then((stored) => {
+  Object.assign(settings, stored);
+  settings.port = Number(settings.port) || DEFAULT_PORT;
+});
+
+// tabId -> { port, windowId, active, items, viewport, ruleCounts, totalMatched }
+const tabFrames = new Map();
+
+let ws = null;
+let wsPort = null;
+let wsStatus = "disconnected"; // "disconnected" | "connecting" | "connected"
+let reconnectTimer = null;
+let reconnectDelay = 1000;
+let keepaliveTimer = null;
+let lastSentJson = "";
+
+function buildStatusPayload(picked) {
+  return {
+    status: wsStatus,
+    port: settings.port,
+    matchedCount: picked ? picked.entry.totalMatched : 0,
+    assistActive: Boolean(picked),
+    ruleCounts: picked ? picked.entry.ruleCounts : {},
+  };
+}
+
+function broadcastStatus(picked) {
+  chrome.runtime
+    .sendMessage({ type: "statusUpdate", ...buildStatusPayload(picked) })
+    .catch(() => {});
+}
+function effectiveCss() {
+  return settings.customCss && settings.customCss.trim()
+    ? settings.customCss
+    : DEFAULT_CSS;
+}
+
+function sendWs(payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  const json = JSON.stringify(payload);
+  if (json === lastSentJson) return true;
+  lastSentJson = json;
+  ws.send(json);
+  return true;
+}
+
+function sendClear() {
+  sendWs({ type: "clear", layerId: LAYER_ID });
+}
+
+function stopKeepalive() {
+  if (keepaliveTimer !== null) {
+    clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
+  }
+}
+
+function startKeepalive() {
+  stopKeepalive();
+  keepaliveTimer = setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+    }
+  }, 20000);
+}
+
+function closeSocket() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  stopKeepalive();
+  const prev = ws;
+  ws = null;
+  wsPort = null;
+  wsStatus = "disconnected";
+  lastSentJson = "";
+  if (prev) {
+    try {
+      prev.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+function hasActiveAssistTab() {
+  for (const entry of tabFrames.values()) {
+    if (entry.active) return true;
+  }
+  return false;
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer !== null) return;
+  if (!settings.enabled || !hasActiveAssistTab()) return;
+  const delay = reconnectDelay;
+  reconnectDelay = Math.min(reconnectDelay * 2, 5000);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectSocket();
+  }, delay);
+}
+
+function connectSocket(force = false) {
+  const targetPort = Number(settings.port) || DEFAULT_PORT;
+  if (!force && ws && wsPort === targetPort && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  closeSocket();
+  wsPort = targetPort;
+  wsStatus = "connecting";
+
+  let socket;
+  try {
+    socket = new WebSocket(`ws://127.0.0.1:${targetPort}`);
+  } catch {
+    wsStatus = "disconnected";
+    scheduleReconnect();
+    return;
+  }
+
+  ws = socket;
+
+  socket.addEventListener("open", () => {
+    if (ws !== socket) return;
+    wsStatus = "connected";
+    reconnectDelay = 1000;
+    lastSentJson = "";
+    startKeepalive();
+    void pushActiveOverlay();
+  });
+
+  socket.addEventListener("close", () => {
+    if (ws !== socket) return;
+    ws = null;
+    wsStatus = "disconnected";
+    lastSentJson = "";
+    stopKeepalive();
+    void pickActiveEntry().then(broadcastStatus);
+    scheduleReconnect();
+  });
+
+  socket.addEventListener("error", () => {
+    // Error is followed by close.
+  });
+}
+
+async function pickActiveEntry() {
+  if (!settings.enabled) return null;
+
+  let candidates = [];
+  for (const [tabId, entry] of tabFrames.entries()) {
+    if (!entry.active) continue;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (!tab.active) continue;
+      const win = await chrome.windows.get(tab.windowId);
+      if (win.state === "minimized") continue;
+      candidates.push({ tabId, entry, tab, win });
+    } catch {
+      tabFrames.delete(tabId);
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  const focused = candidates.find((c) => c.win.focused);
+  return focused || candidates[0];
+}
+
+function buildNodes(items) {
+  return items.map((item) => ({
+    id: `raid-${item.id}`,
+    tag: "div",
+    className: "hr-box",
+    attrs: {
+      "data-raid-id": String(item.id),
+      "data-rule-id": String(item.ruleId || ""),
+    },
+    style: {
+      left: `${item.left}px`,
+      top: `${item.top}px`,
+      width: `${item.width}px`,
+      height: `${item.height}px`,
+      "--hr-color": item.color,
+    },
+  }));
+}
+
+let pushQueued = false;
+let pushing = false;
+
+async function pushActiveOverlay() {
+  await settingsReady;
+  if (pushing) {
+    pushQueued = true;
+    return;
+  }
+  pushing = true;
+  try {
+    do {
+      pushQueued = false;
+      const picked = await pickActiveEntry();
+      broadcastStatus(picked);
+      if (!picked) {
+        sendClear();
+        continue;
+      }
+
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        connectSocket();
+        continue;
+      }
+      if (ws.readyState !== WebSocket.OPEN) continue;
+
+      const { entry, tab, win } = picked;
+      if (!entry.items.length) {
+        sendClear();
+        continue;
+      }
+
+      sendWs({
+        type: "render",
+        layerId: LAYER_ID,
+        visible: true,
+        target: {
+          title: tab.title || "",
+          windowRect: {
+            left: win.left ?? 0,
+            top: win.top ?? 0,
+            width: win.width ?? 0,
+            height: win.height ?? 0,
+          },
+          viewport: entry.viewport,
+          focused: Boolean(win.focused),
+        },
+        css: effectiveCss(),
+        nodes: buildNodes(entry.items),
+      });
+    } while (pushQueued);
+  } finally {
+    pushing = false;
+  }
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "highraid-page") return;
+  const tabId = port.sender?.tab?.id;
+  if (tabId == null) return;
+
+  const entry = {
+    port,
+    windowId: port.sender?.tab?.windowId ?? null,
+    active: false,
+    items: [],
+    viewport: null,
+    ruleCounts: {},
+    totalMatched: 0,
+  };
+  tabFrames.set(tabId, entry);
+
+  port.onMessage.addListener((msg) => {
+    if (msg?.type !== "frame") return;
+    entry.active = Boolean(msg.active);
+    entry.items = Array.isArray(msg.items) ? msg.items : [];
+    entry.viewport = msg.viewport || null;
+    entry.ruleCounts = msg.ruleCounts && typeof msg.ruleCounts === "object" ? msg.ruleCounts : {};
+    entry.totalMatched = Number(msg.totalMatched) || 0;
+    void pushActiveOverlay();
+  });
+
+  port.onDisconnect.addListener(() => {
+    if (tabFrames.get(tabId) === entry) {
+      tabFrames.delete(tabId);
+      void pushActiveOverlay();
+    }
+  });
+});
+
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  const entry = tabFrames.get(tabId);
+  if (entry) {
+    try {
+      entry.port.postMessage({ type: "resync" });
+    } catch {
+      // Ignore stale port.
+    }
+  }
+  void pushActiveOverlay();
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabFrames.delete(tabId)) {
+    void pushActiveOverlay();
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.title || changeInfo.status === "complete") {
+    if (tabFrames.has(tabId)) {
+      void pushActiveOverlay();
+    }
+  }
+});
+
+chrome.windows.onFocusChanged.addListener(() => {
+  void pushActiveOverlay();
+});
+
+chrome.windows.onBoundsChanged?.addListener(() => {
+  void pushActiveOverlay();
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  let portChanged = false;
+  if (changes.enabled) settings.enabled = changes.enabled.newValue !== false;
+  if (changes.port) {
+    settings.port = Number(changes.port.newValue) || DEFAULT_PORT;
+    portChanged = true;
+  }
+  if (changes.customCss) settings.customCss = String(changes.customCss.newValue || "");
+
+  if (!settings.enabled) {
+    sendClear();
+  } else if (portChanged) {
+    connectSocket(true);
+  } else {
+    lastSentJson = "";
+    void pushActiveOverlay();
+  }
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "getStatus") {
+    settingsReady
+      .then(() => {
+        if (settings.enabled && (!ws || ws.readyState === WebSocket.CLOSED)) {
+          connectSocket();
+        }
+        return pickActiveEntry();
+      })
+      .then((picked) => {
+        sendResponse(buildStatusPayload(picked));
+      });
+    return true;
+  }
+
+  if (message?.type === "reconnect") {
+    settingsReady.then(() => {
+      connectSocket(true);
+      setTimeout(() => {
+        sendResponse({ status: wsStatus, port: settings.port });
+      }, 300);
+    });
+    return true;
+  }
+});
