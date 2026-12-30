@@ -62,26 +62,49 @@
     let totalMatched = 0;
 
     const cards = document.querySelectorAll(".btn-multi-raid");
+    const entries = [];
     for (let i = 0; i < cards.length; i++) {
       const el = cards[i];
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) continue;
+      entries.push({ rect, raid: readRaidCard(el, i) });
+    }
 
-      const raid = readRaidCard(el, i);
-      const matched = M.matchRaid(raid, settings.rules);
-      if (!matched) continue;
+    const baseByBoss = M.buildBossDurationMap(entries.map((e) => e.raid));
+    const scoredEntries = [];
+    for (const { rect, raid } of entries) {
+      const rule = M.findFirstMatchingRule(raid.name, settings.rules);
+      if (!rule) continue;
+      const scored = M.scoreRaid(raid, rule, baseByBoss, {
+        bpMode: settings.bpMode,
+        congestion: settings.congestion,
+        bias: settings.bias,
+      });
+      if (!scored) continue;
 
       totalMatched++;
-      if (matched.id) {
-        ruleCounts[matched.id] = (ruleCounts[matched.id] || 0) + 1;
+      if (rule.id) {
+        ruleCounts[rule.id] = (ruleCounts[rule.id] || 0) + 1;
       }
+      scoredEntries.push({
+        rect,
+        raid,
+        ruleId: rule.id || "",
+        score: scored.score,
+        color: scored.color,
+      });
+    }
 
+    const ranked = M.assignTopRanks(scoredEntries, 2);
+    for (const { rect, raid, ruleId, score, color, rank } of ranked) {
       if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) continue;
 
       items.push({
         id: raid.id,
-        ruleId: matched.id || "",
-        color: matched.color || M.DEFAULT_COLOR,
+        ruleId,
+        color,
+        score,
+        rank,
         left: roundHalf(rect.left),
         top: roundHalf(rect.top),
         width: roundHalf(rect.width),
@@ -171,7 +194,6 @@
         });
       }
       if (tickTimer === null) {
-        // Re-evaluate countdown timers crossing remaining-time rule thresholds.
         tickTimer = setInterval(scheduleSync, 500);
       }
     } else {
@@ -190,7 +212,7 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     let changed = false;
-    for (const key of ["enabled", "rules"]) {
+    for (const key of ["enabled", "bpMode", "congestion", "bias", "rules"]) {
       if (changes[key]) {
         settings[key] = changes[key].newValue;
         changed = true;
@@ -225,7 +247,7 @@
     }
     if (port) {
       try {
-        port.postMessage({ type: "frame", active: false, items: [], viewport: null });
+        port.postMessage({ type: "frame", active: false, items: [], viewport: null, ruleCounts: {}, totalMatched: 0 });
       } catch {
         // Ignore disconnect errors on unload.
       }

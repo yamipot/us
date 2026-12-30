@@ -16,7 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::Notify;
 
-use crate::protocol::{ClientMessage, FrontendLayer, FrontendSnapshot, TargetInfo};
+use crate::protocol::{ClientMessage, FrontendLayer, FrontendSnapshot, TargetInfo, ViewportInfo};
 use crate::server::{run_ws_server, ServerEvent};
 use crate::win32::{
     configure_click_through, find_target_placement, hide_overlay, refresh_owner_viewport,
@@ -24,7 +24,6 @@ use crate::win32::{
 };
 
 const DEFAULT_PORT: u16 = 17320;
-const OVERLAY_LABEL: &str = "overlay";
 const CONFIG_FILE_NAME: &str = "overlaydisplay.json";
 
 fn default_port() -> u16 {
@@ -98,6 +97,14 @@ fn resolve_port(config_port: u16) -> u16 {
     config_port
 }
 
+fn window_label(conn_id: u64) -> String {
+    format!("overlay-{conn_id}")
+}
+
+fn parse_conn_id(label: &str) -> Option<u64> {
+    label.strip_prefix("overlay-")?.parse::<u64>().ok()
+}
+
 #[derive(Clone, Debug)]
 struct StoredLayer {
     layer_id: String,
@@ -108,23 +115,34 @@ struct StoredLayer {
 }
 
 #[derive(Default)]
-struct SharedState {
-    layers: BTreeMap<(u64, String), StoredLayer>,
+struct ConnState {
+    layers: BTreeMap<String, StoredLayer>,
     frontend_ready: bool,
     last_snapshot: Option<FrontendSnapshot>,
     current_owner: Option<isize>,
     current_rect: Option<PhysicalRect>,
     currently_visible: bool,
+    active_target: Option<TargetInfo>,
+}
+
+#[derive(Default)]
+struct SharedState {
+    conns: BTreeMap<u64, ConnState>,
 }
 
 #[tauri::command]
-fn overlay_ready(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> Option<FrontendSnapshot> {
+fn overlay_ready(
+    label: String,
+    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
+) -> Option<FrontendSnapshot> {
+    let conn_id = parse_conn_id(&label)?;
     let mut guard = state.lock().ok()?;
-    guard.frontend_ready = true;
-    guard.last_snapshot.clone()
+    let conn = guard.conns.get_mut(&conn_id)?;
+    conn.frontend_ready = true;
+    conn.last_snapshot.clone()
 }
 
-fn build_snapshot(layers: &BTreeMap<(u64, String), StoredLayer>) -> (FrontendSnapshot, Option<TargetInfo>) {
+fn build_snapshot(layers: &BTreeMap<String, StoredLayer>) -> (FrontendSnapshot, Option<TargetInfo>) {
     let mut out = Vec::new();
     let mut target: Option<TargetInfo> = None;
 
@@ -146,35 +164,121 @@ fn build_snapshot(layers: &BTreeMap<(u64, String), StoredLayer>) -> (FrontendSna
     (FrontendSnapshot { layers: out }, target)
 }
 
-fn sync_overlay(app: &AppHandle, shared: &Arc<Mutex<SharedState>>, force_find_window: bool) -> bool {
-    let (snapshot, target, prev_owner, frontend_ready, snapshot_changed) = {
+fn ensure_overlay_window(app: &AppHandle, label: &str) -> Option<tauri::WebviewWindow> {
+    if let Some(existing) = app.get_webview_window(label) {
+        return Some(existing);
+    }
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .title("OverlayDisplay")
+        .inner_size(1.0, 1.0)
+        .decorations(false)
+        .focused(false)
+        .focusable(false)
+        .resizable(false)
+        .shadow(false)
+        .skip_taskbar(true)
+        .transparent(true)
+        .visible(false)
+        .build()
+        .ok()?;
+    let _ = configure_click_through(&window);
+    Some(window)
+}
+
+fn apply_placement_on_main_thread(
+    app: &AppHandle,
+    shared: &Arc<Mutex<SharedState>>,
+    conn_id: u64,
+    placement: Option<TargetPlacement>,
+) {
+    let app_handle = app.clone();
+    let shared_clone = shared.clone();
+    let label = window_label(conn_id);
+    let _ = app.run_on_main_thread(move || {
+        let Ok(mut guard) = shared_clone.lock() else {
+            return;
+        };
+        let Some(conn) = guard.conns.get_mut(&conn_id) else {
+            if let Some(win) = app_handle.get_webview_window(&label) {
+                let _ = win.destroy();
+            }
+            return;
+        };
+
+        if let Some(place) = placement {
+            let Some(window) = ensure_overlay_window(&app_handle, &label) else {
+                return;
+            };
+            let _ = show_over_target(
+                &window,
+                place,
+                &mut conn.current_owner,
+                &mut conn.current_rect,
+                &mut conn.currently_visible,
+            );
+        } else if let Some(window) = app_handle.get_webview_window(&label) {
+            let _ = hide_overlay(
+                &window,
+                &mut conn.current_owner,
+                &mut conn.current_rect,
+                &mut conn.currently_visible,
+            );
+        } else {
+            conn.current_owner = None;
+            conn.current_rect = None;
+            conn.currently_visible = false;
+        }
+    });
+}
+
+fn sync_connection(
+    app: &AppHandle,
+    shared: &Arc<Mutex<SharedState>>,
+    conn_id: u64,
+    force_find_window: bool,
+) -> bool {
+    let (snapshot, target, prev_owner, frontend_ready, snapshot_changed, other_owners) = {
         let mut guard = match shared.lock() {
             Ok(g) => g,
             Err(_) => return false,
         };
-        let (snapshot, target) = build_snapshot(&guard.layers);
-        let changed = guard.last_snapshot.as_ref() != Some(&snapshot);
+        let other_owners: Vec<isize> = guard
+            .conns
+            .iter()
+            .filter(|(&cid, c)| cid != conn_id && c.currently_visible)
+            .filter_map(|(_, c)| c.current_owner)
+            .collect();
+
+        let Some(conn) = guard.conns.get_mut(&conn_id) else {
+            return false;
+        };
+        let (snapshot, target) = build_snapshot(&conn.layers);
+        let changed = conn.last_snapshot.as_ref() != Some(&snapshot);
         if changed {
-            guard.last_snapshot = Some(snapshot.clone());
+            conn.last_snapshot = Some(snapshot.clone());
         }
+        conn.active_target = target.clone();
         (
             snapshot,
             target,
-            guard.current_owner,
-            guard.frontend_ready,
+            conn.current_owner,
+            conn.frontend_ready,
             changed,
+            other_owners,
         )
     };
 
+    let label = window_label(conn_id);
     if frontend_ready && snapshot_changed {
-        let _ = app.emit("overlay:state", &snapshot);
+        let _ = app.emit(&format!("overlay:state:{label}"), &snapshot);
     }
 
     let has_visible = !snapshot.layers.is_empty();
-    let placement: Option<TargetPlacement> = if has_visible {
+    let placement = if has_visible {
         if let Some(ref tgt) = target {
             if !force_find_window {
                 prev_owner
+                    .filter(|o| !other_owners.contains(o))
                     .and_then(|owner| {
                         refresh_owner_viewport(owner, tgt.viewport.as_ref()).map(|vp| {
                             TargetPlacement {
@@ -183,9 +287,9 @@ fn sync_overlay(app: &AppHandle, shared: &Arc<Mutex<SharedState>>, force_find_wi
                             }
                         })
                     })
-                    .or_else(|| find_target_placement(tgt))
+                    .or_else(|| find_target_placement(tgt, &other_owners))
             } else {
-                find_target_placement(tgt)
+                find_target_placement(tgt, &other_owners)
             }
         } else {
             None
@@ -194,30 +298,101 @@ fn sync_overlay(app: &AppHandle, shared: &Arc<Mutex<SharedState>>, force_find_wi
         None
     };
 
-    let app_handle = app.clone();
-    let shared_clone = shared.clone();
-    let _ = app.run_on_main_thread(move || {
-        let Some(window) = app_handle.get_webview_window(OVERLAY_LABEL) else {
-            return;
-        };
-        let Ok(mut guard) = shared_clone.lock() else {
-            return;
-        };
-        let SharedState {
-            current_owner,
-            current_rect,
-            currently_visible,
-            ..
-        } = &mut *guard;
+    apply_placement_on_main_thread(app, shared, conn_id, placement);
+    has_visible
+}
 
-        if let Some(place) = placement {
-            let _ = show_over_target(&window, place, current_owner, current_rect, currently_visible);
-        } else {
-            let _ = hide_overlay(&window, current_owner, current_rect, currently_visible);
+fn destroy_connection_window(app: &AppHandle, conn_id: u64) {
+    let app_handle = app.clone();
+    let label = window_label(conn_id);
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_handle.get_webview_window(&label) {
+            let mut owner = None;
+            let mut rect = None;
+            let mut vis = true;
+            let _ = hide_overlay(&win, &mut owner, &mut rect, &mut vis);
+            let _ = win.destroy();
         }
     });
+}
 
-    has_visible
+// Lightweight geometry poll: only touches the main thread when a tracked browser moves/resizes/minimizes.
+fn track_visible_windows(app: &AppHandle, shared: &Arc<Mutex<SharedState>>) -> bool {
+    struct TrackItem {
+        conn_id: u64,
+        owner: Option<isize>,
+        prev_rect: Option<PhysicalRect>,
+        was_visible: bool,
+        target: Option<TargetInfo>,
+        viewport: Option<ViewportInfo>,
+    }
+
+    let items: Vec<TrackItem> = {
+        let Ok(guard) = shared.lock() else {
+            return false;
+        };
+        guard
+            .conns
+            .iter()
+            .filter_map(|(&conn_id, conn)| {
+                let has_visible = conn
+                    .last_snapshot
+                    .as_ref()
+                    .map(|s| !s.layers.is_empty())
+                    .unwrap_or(false);
+                if !has_visible {
+                    return None;
+                }
+                Some(TrackItem {
+                    conn_id,
+                    owner: conn.current_owner,
+                    prev_rect: conn.current_rect,
+                    was_visible: conn.currently_visible,
+                    viewport: conn.active_target.as_ref().and_then(|t| t.viewport.clone()),
+                    target: conn.active_target.clone(),
+                })
+            })
+            .collect()
+    };
+
+    if items.is_empty() {
+        return false;
+    }
+
+    let mut claimed_owners: Vec<isize> = Vec::with_capacity(items.len());
+    for item in items {
+        let next = if let Some(owner) = item.owner {
+            if !claimed_owners.contains(&owner) {
+                refresh_owner_viewport(owner, item.viewport.as_ref()).map(|vp| TargetPlacement {
+                    owner_hwnd: owner,
+                    viewport: vp,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            item.target
+                .as_ref()
+                .and_then(|tgt| find_target_placement(tgt, &claimed_owners))
+        });
+
+        if let Some(place) = next {
+            claimed_owners.push(place.owner_hwnd);
+            if !item.was_visible
+                || item.owner != Some(place.owner_hwnd)
+                || item.prev_rect != Some(place.viewport)
+            {
+                apply_placement_on_main_thread(app, shared, item.conn_id, Some(place));
+            }
+        } else if item.was_visible || item.owner.is_some() {
+            apply_placement_on_main_thread(app, shared, item.conn_id, None);
+        }
+    }
+
+    true
 }
 
 pub fn run() {
@@ -234,26 +409,6 @@ pub fn run() {
         .manage(shared.clone())
         .invoke_handler(tauri::generate_handler![overlay_ready])
         .setup(move |app| {
-            let window = WebviewWindowBuilder::new(
-                app,
-                OVERLAY_LABEL,
-                WebviewUrl::App("index.html".into()),
-            )
-            .title("OverlayDisplay")
-            .inner_size(1.0, 1.0)
-            .decorations(false)
-            .focused(false)
-            .focusable(false)
-            .resizable(false)
-            .shadow(false)
-            .skip_taskbar(true)
-            .transparent(true)
-            .visible(false)
-            .build()?;
-
-            let _ = configure_click_through(&window);
-
-            // Minimal tray icon so the user can see the port and quit cleanly.
             let info = MenuItem::with_id(
                 app,
                 "info",
@@ -284,72 +439,81 @@ pub fn run() {
                 }
             });
 
-            // Process WebSocket commands from extensions.
             let app_events = app.handle().clone();
             let shared_events = shared_setup.clone();
             let wake_events = wake_setup.clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = rx.recv().await {
-                    let mut force_find = false;
-                    {
-                        let Ok(mut guard) = shared_events.lock() else {
-                            continue;
-                        };
-                        match event {
-                            ServerEvent::Message { conn_id, message } => match message {
-                                ClientMessage::Render {
-                                    layer_id,
-                                    visible,
-                                    target,
-                                    css,
-                                    nodes,
-                                } => {
-                                    let key = (conn_id, layer_id.clone());
-                                    let prev_target =
-                                        guard.layers.get(&key).and_then(|l| l.target.clone());
-                                    if prev_target.as_ref().and_then(|t| t.title.as_ref())
-                                        != target.as_ref().and_then(|t| t.title.as_ref())
-                                        || prev_target.as_ref().and_then(|t| t.window_rect.as_ref())
-                                            != target.as_ref().and_then(|t| t.window_rect.as_ref())
-                                        || guard.current_owner.is_none()
-                                    {
-                                        force_find = true;
+                    match event {
+                        ServerEvent::Message { conn_id, message } => {
+                            let mut force_find = false;
+                            {
+                                let Ok(mut guard) = shared_events.lock() else {
+                                    continue;
+                                };
+                                let conn = guard.conns.entry(conn_id).or_default();
+                                match message {
+                                    ClientMessage::Render {
+                                        layer_id,
+                                        visible,
+                                        target,
+                                        css,
+                                        nodes,
+                                    } => {
+                                        let prev_target = conn
+                                            .layers
+                                            .get(&layer_id)
+                                            .and_then(|l| l.target.clone());
+                                        if prev_target.as_ref().and_then(|t| t.title.as_ref())
+                                            != target.as_ref().and_then(|t| t.title.as_ref())
+                                            || prev_target
+                                                .as_ref()
+                                                .and_then(|t| t.window_rect.as_ref())
+                                                != target
+                                                    .as_ref()
+                                                    .and_then(|t| t.window_rect.as_ref())
+                                            || conn.current_owner.is_none()
+                                        {
+                                            force_find = true;
+                                        }
+                                        conn.layers.insert(
+                                            layer_id.clone(),
+                                            StoredLayer {
+                                                layer_id,
+                                                visible,
+                                                target,
+                                                css,
+                                                nodes,
+                                            },
+                                        );
                                     }
-                                    guard.layers.insert(
-                                        key,
-                                        StoredLayer {
-                                            layer_id,
-                                            visible,
-                                            target,
-                                            css,
-                                            nodes,
-                                        },
-                                    );
+                                    ClientMessage::Clear { layer_id } => {
+                                        conn.layers.remove(&layer_id);
+                                    }
+                                    ClientMessage::Ping { .. } => continue,
                                 }
-                                ClientMessage::Clear { layer_id } => {
-                                    guard.layers.remove(&(conn_id, layer_id));
-                                }
-                                ClientMessage::Ping { .. } => {}
-                            },
-                            ServerEvent::Disconnected { conn_id } => {
-                                guard.layers.retain(|(cid, _), _| *cid != conn_id);
+                            }
+
+                            if sync_connection(&app_events, &shared_events, conn_id, force_find) {
+                                wake_events.notify_one();
                             }
                         }
-                    }
-
-                    if sync_overlay(&app_events, &shared_events, force_find) {
-                        wake_events.notify_one();
+                        ServerEvent::Disconnected { conn_id } => {
+                            if let Ok(mut guard) = shared_events.lock() {
+                                guard.conns.remove(&conn_id);
+                            }
+                            destroy_connection_window(&app_events, conn_id);
+                        }
                     }
                 }
             });
 
-            // Track Chrome window movement/resize/minimize while overlay is visible; sleep when hidden.
             let app_tracker = app.handle().clone();
             let shared_tracker = shared_setup;
             let wake_tracker = wake_setup;
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let active = sync_overlay(&app_tracker, &shared_tracker, false);
+                    let active = track_visible_windows(&app_tracker, &shared_tracker);
                     if active {
                         tokio::time::sleep(Duration::from_millis(16)).await;
                     } else {
@@ -360,6 +524,13 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running OverlayDisplay");
+        .build(tauri::generate_context!())
+        .expect("error while building OverlayDisplay")
+        .run(|_app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

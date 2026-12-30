@@ -10,6 +10,39 @@ const DEFAULT_CSS = `.hr-box {
     0 0 0 1px rgba(0, 0, 0, 0.5),
     0 0 14px color-mix(in srgb, var(--hr-color, #ff3b30) 55%, transparent);
   pointer-events: none;
+}
+.hr-box.hr-top {
+  border-width: 4px;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.55),
+    0 0 18px color-mix(in srgb, var(--hr-color, #34c759) 75%, transparent);
+}
+.hr-score {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--hr-color, #34c759);
+  color: #ffffff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
+  font: 700 12px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+.hr-score.hr-top-score {
+  font-size: 13px;
+  padding: 1px 7px;
+  box-shadow: 0 0 0 1.5px #ffd60a, 0 2px 6px rgba(0, 0, 0, 0.6);
+}
+.hr-star {
+  position: absolute;
+  top: 24px;
+  right: 4px;
+  font: 700 36px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #ffd60a;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.45));
+  pointer-events: none;
 }`;
 
 let settings = {
@@ -189,22 +222,46 @@ async function pickActiveEntry() {
 }
 
 function buildNodes(items) {
-  return items.map((item) => ({
-    id: `raid-${item.id}`,
-    tag: "div",
-    className: "hr-box",
-    attrs: {
-      "data-raid-id": String(item.id),
-      "data-rule-id": String(item.ruleId || ""),
-    },
-    style: {
-      left: `${item.left}px`,
-      top: `${item.top}px`,
-      width: `${item.width}px`,
-      height: `${item.height}px`,
-      "--hr-color": item.color,
-    },
-  }));
+  return items.map((item) => {
+    const isTop = item.rank === 1 || item.rank === 2;
+    const node = {
+      id: `raid-${item.id}`,
+      tag: "div",
+      className: isTop ? "hr-box hr-top" : "hr-box",
+      attrs: {
+        "data-raid-id": String(item.id),
+        "data-rule-id": String(item.ruleId || ""),
+      },
+      style: {
+        left: `${item.left}px`,
+        top: `${item.top}px`,
+        width: `${item.width}px`,
+        height: `${item.height}px`,
+        "--hr-color": item.color,
+      },
+    };
+    if (item.score !== null && item.score !== undefined) {
+      node.attrs["data-score"] = String(item.score);
+      if (isTop) node.attrs["data-rank"] = String(item.rank);
+      node.children = [
+        {
+          id: `score-${item.id}`,
+          tag: "span",
+          className: isTop ? "hr-score hr-top-score" : "hr-score",
+          text: String(item.score),
+        },
+      ];
+      if (isTop) {
+        node.children.push({
+          id: `star-${item.id}`,
+          tag: "span",
+          className: "hr-star",
+          text: "★",
+        });
+      }
+    }
+    return node;
+  });
 }
 
 let pushQueued = false;

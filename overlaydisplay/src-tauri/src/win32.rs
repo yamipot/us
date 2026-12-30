@@ -147,7 +147,10 @@ mod imp {
         Ok(())
     }
 
-    pub fn find_target_placement(target: &TargetInfo) -> Option<TargetPlacement> {
+    pub fn find_target_placement(
+        target: &TargetInfo,
+        exclude_owners: &[isize],
+    ) -> Option<TargetPlacement> {
         struct Candidate {
             hwnd: HWND,
             score: i64,
@@ -156,12 +159,16 @@ mod imp {
 
         struct Search<'a> {
             target: &'a TargetInfo,
+            exclude_owners: &'a [isize],
             foreground: HWND,
             best: Option<Candidate>,
         }
 
         unsafe extern "system" fn enum_top(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let search = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
+            if search.exclude_owners.contains(&(hwnd.0 as isize)) {
+                return BOOL(1);
+            }
             if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
                 return BOOL(1);
             }
@@ -233,6 +240,7 @@ mod imp {
 
         let mut search = Search {
             target,
+            exclude_owners,
             foreground: unsafe { GetForegroundWindow() },
             best: None,
         };
@@ -402,7 +410,10 @@ mod imp {
     pub fn configure_click_through(_window: &WebviewWindow) -> Result<(), String> {
         Ok(())
     }
-    pub fn find_target_placement(_target: &TargetInfo) -> Option<TargetPlacement> {
+    pub fn find_target_placement(
+        _target: &TargetInfo,
+        _exclude_owners: &[isize],
+    ) -> Option<TargetPlacement> {
         None
     }
     pub fn refresh_owner_viewport(

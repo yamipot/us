@@ -174,12 +174,13 @@
       if (lastSnapshot) applyState(lastSnapshot);
     });
     const tauri = window.__TAURI__;
-    if (!tauri?.event?.listen) return;
-    await tauri.event.listen("overlay:state", (event) => {
+    if (!tauri?.event?.listen || !tauri?.webviewWindow?.getCurrentWebviewWindow) return;
+    const label = tauri.webviewWindow.getCurrentWebviewWindow().label;
+    await tauri.event.listen(`overlay:state:${label}`, (event) => {
       applyState(event.payload);
     });
     if (tauri.core?.invoke) {
-      const initial = await tauri.core.invoke("overlay_ready").catch(() => null);
+      const initial = await tauri.core.invoke("overlay_ready", { label }).catch(() => null);
       if (initial) applyState(initial);
     }
   }

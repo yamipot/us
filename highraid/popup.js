@@ -5,24 +5,24 @@
     statusPill: document.getElementById("status-pill"),
     statusText: document.getElementById("status-text"),
     globalEnabled: document.getElementById("global-enabled"),
-    addRuleBtn: document.getElementById("add-rule-btn"),
+    bpModeGroup: document.getElementById("bp-mode-group"),
+    congestionGroup: document.getElementById("congestion-group"),
+    biasGroup: document.getElementById("bias-group"),
     editJsonBtn: document.getElementById("edit-json-btn"),
+    addRuleBtn: document.getElementById("add-rule-btn"),
     rulesList: document.getElementById("rules-list"),
     emptyState: document.getElementById("empty-state"),
     ruleForm: document.getElementById("rule-form"),
     formHeading: document.getElementById("form-heading"),
     cancelRuleBtn: document.getElementById("cancel-rule-btn"),
-    fName: document.getElementById("f-name"),
-    fBoss: document.getElementById("f-boss"),
-    fHpMin: document.getElementById("f-hp-min"),
-    fHpMax: document.getElementById("f-hp-max"),
-    fPlayersMin: document.getElementById("f-players-min"),
-    fPlayersMax: document.getElementById("f-players-max"),
-    fTimeMin: document.getElementById("f-time-min"),
-    fTimeMax: document.getElementById("f-time-max"),
-    fBpReduced: document.getElementById("f-bp-reduced"),
-    fColor: document.getElementById("f-color"),
-    swatches: document.getElementById("color-swatches"),
+    rName: document.getElementById("r-name"),
+    rBoss: document.getElementById("r-boss"),
+    rSpeed: document.getElementById("r-speed"),
+    rCongestion: document.getElementById("r-congestion"),
+    rHpNeeded: document.getElementById("r-hp-needed"),
+    rLockHp: document.getElementById("r-lock-hp"),
+    rBlueChest: document.getElementById("r-blue-chest"),
+    rCarry: document.getElementById("r-carry"),
     jsonPanel: document.getElementById("json-panel"),
     jsonInput: document.getElementById("json-input"),
     jsonError: document.getElementById("json-error"),
@@ -40,29 +40,24 @@
   let editingRuleId = null;
   let liveCounts = {};
 
-  function formatRange(label, min, max, unit = "") {
-    if (min == null && max == null) return null;
-    if (min != null && max != null) return `${label} ${min}–${max}${unit}`;
-    if (min != null) return `${label} ≥${min}${unit}`;
-    return `${label} ≤${max}${unit}`;
+  function capitalize(str) {
+    return str ? str[0].toUpperCase() + str.slice(1) : "";
   }
 
   function buildRuleTags(rule) {
     const tags = [];
-    if (rule.boss && rule.boss.trim()) tags.push(`Boss: ${rule.boss.trim()}`);
-    const hp = formatRange("HP", rule.hpMin, rule.hpMax, "%");
-    if (hp) tags.push(hp);
-    const players = formatRange("Players", rule.playersMin, rule.playersMax);
-    if (players) tags.push(players);
-
-    const tMin = rule.timeMinSec != null ? M.formatSecondsForInput(rule.timeMinSec) : null;
-    const tMax = rule.timeMaxSec != null ? M.formatSecondsForInput(rule.timeMaxSec) : null;
-    const timeUnit = (tMin && !tMin.includes(":")) || (tMax && !tMax.includes(":")) ? "m" : "";
-    const time = formatRange("Time", tMin, tMax, timeUnit);
-    if (time) tags.push(time);
-
-    if (rule.bpReducedOnly) tags.push("BP-");
-    if (!tags.length) tags.push("Any");
+    tags.push(rule.boss && rule.boss.trim() ? `Boss: ${rule.boss.trim()}` : "All Bosses");
+    tags.push(`Speed: ${capitalize(rule.mySpeed || "medium")}`);
+    if (rule.congestion && rule.congestion !== "global") {
+      tags.push(`Congest: ${capitalize(rule.congestion)}`);
+    }
+    if (rule.needBlueChest === false) {
+      tags.push("No Blue");
+    } else if (rule.hpNeeded != null && rule.hpNeeded > 0) {
+      tags.push(`Line ${rule.hpNeeded}%`);
+    }
+    if (rule.lockHp != null && rule.lockHp > 0) tags.push(`Lock ${rule.lockHp}%`);
+    tags.push(rule.canCarry ? "Carry" : "No Carry");
     return tags;
   }
 
@@ -77,10 +72,30 @@
     return chrome.storage.local.set(patch);
   }
 
+  function closeAllEditors() {
+    editingRuleId = null;
+    els.ruleForm.hidden = true;
+    els.jsonPanel.hidden = true;
+    els.jsonError.textContent = "";
+    els.jsonError.hidden = true;
+  }
+
+  function syncSegmented(container, attrName, activeValue) {
+    for (const btn of container.querySelectorAll(`[data-${attrName}]`)) {
+      const value = btn.getAttribute(`data-${attrName}`);
+      const active = value === activeValue;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", String(active));
+    }
+  }
+
   function syncSettingsInputs() {
     els.globalEnabled.checked = state.enabled !== false;
     els.sPort.value = String(state.port || M.DEFAULT_PORT);
     els.sCss.value = state.customCss || M.DEFAULT_CSS;
+    syncSegmented(els.bpModeGroup, "bp-mode", state.bpMode || "prefer");
+    syncSegmented(els.congestionGroup, "congestion", state.congestion || "medium");
+    syncSegmented(els.biasGroup, "bias", state.bias || "balanced");
   }
 
   function renderRules() {
@@ -98,10 +113,6 @@
       const header = document.createElement("div");
       header.className = "rule-header";
 
-      const dot = document.createElement("span");
-      dot.className = "color-dot";
-      dot.style.background = rule.color || M.DEFAULT_COLOR;
-
       const name = document.createElement("span");
       name.className = "rule-name";
       name.textContent = ruleDisplayName(rule, index);
@@ -112,7 +123,7 @@
       badge.dataset.ruleCount = rule.id;
       badge.textContent = String(count);
 
-      header.append(dot, name, badge);
+      header.append(name, badge);
 
       const tagsWrap = document.createElement("div");
       tagsWrap.className = "rule-tags";
@@ -136,18 +147,14 @@
       toggleInput.checked = rule.enabled !== false;
       toggleInput.addEventListener("change", () => {
         const next = rules.map((r) => (r.id === rule.id ? { ...r, enabled: toggleInput.checked } : r));
-        void saveState({ rules: next }).then(renderRules);
+        void saveState({ rules: next }).then(() => {
+          renderRules();
+          setTimeout(refreshStatus, 200);
+        });
       });
       const slider = document.createElement("span");
       slider.className = "slider";
       toggleLabel.append(toggleInput, slider);
-
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "icon-btn";
-      editBtn.title = "Edit";
-      editBtn.textContent = "✎";
-      editBtn.addEventListener("click", () => openForm(rule));
 
       const upBtn = document.createElement("button");
       upBtn.type = "button";
@@ -159,8 +166,18 @@
         if (index === 0) return;
         const next = [...rules];
         [next[index - 1], next[index]] = [next[index], next[index - 1]];
-        void saveState({ rules: next }).then(renderRules);
+        void saveState({ rules: next }).then(() => {
+          renderRules();
+          setTimeout(refreshStatus, 200);
+        });
       });
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "icon-btn";
+      editBtn.title = "Edit";
+      editBtn.textContent = "✎";
+      editBtn.addEventListener("click", () => openRuleForm(rule));
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";
@@ -169,8 +186,11 @@
       delBtn.textContent = "×";
       delBtn.addEventListener("click", () => {
         const next = rules.filter((r) => r.id !== rule.id);
-        if (editingRuleId === rule.id) closeForm();
-        void saveState({ rules: next }).then(renderRules);
+        if (editingRuleId === rule.id) closeAllEditors();
+        void saveState({ rules: next }).then(() => {
+          renderRules();
+          setTimeout(refreshStatus, 200);
+        });
       });
 
       actions.append(toggleLabel, upBtn, editBtn, delBtn);
@@ -179,42 +199,28 @@
     });
   }
 
-  function openForm(rule = null) {
-    closeJsonPanel();
+  function openRuleForm(rule = null) {
+    closeAllEditors();
     editingRuleId = rule ? rule.id : null;
     els.formHeading.textContent = rule ? "Edit Rule" : "New Rule";
-    els.fName.value = rule?.name ?? "";
-    els.fBoss.value = rule?.boss ?? "";
-    els.fHpMin.value = rule?.hpMin ?? "";
-    els.fHpMax.value = rule?.hpMax ?? "";
-    els.fPlayersMin.value = rule?.playersMin ?? "";
-    els.fPlayersMax.value = rule?.playersMax ?? "";
-    els.fTimeMin.value = rule?.timeMinSec != null ? M.formatSecondsForInput(rule.timeMinSec) : "";
-    els.fTimeMax.value = rule?.timeMaxSec != null ? M.formatSecondsForInput(rule.timeMaxSec) : "";
-    els.fBpReduced.checked = Boolean(rule?.bpReducedOnly);
-    els.fColor.value = rule?.color || M.DEFAULT_COLOR;
+    els.rName.value = rule?.name ?? "";
+    els.rBoss.value = rule?.boss ?? "";
+    els.rSpeed.value = rule?.mySpeed || "medium";
+    els.rCongestion.value = rule?.congestion || "global";
+    els.rHpNeeded.value = rule?.hpNeeded ?? "";
+    els.rLockHp.value = rule?.lockHp ?? "";
+    els.rBlueChest.checked = rule ? rule.needBlueChest !== false : true;
+    els.rHpNeeded.disabled = !els.rBlueChest.checked;
+    els.rCarry.checked = Boolean(rule?.canCarry);
     els.ruleForm.hidden = false;
-    els.fName.focus();
-  }
-
-  function closeForm() {
-    editingRuleId = null;
-    els.ruleForm.hidden = true;
+    els.rName.focus();
   }
 
   function openJsonPanel() {
-    closeForm();
+    closeAllEditors();
     els.jsonInput.value = M.serializeConfigJson(state);
-    els.jsonError.textContent = "";
-    els.jsonError.hidden = true;
     els.jsonPanel.hidden = false;
     els.jsonInput.focus();
-  }
-
-  function closeJsonPanel() {
-    els.jsonPanel.hidden = true;
-    els.jsonError.textContent = "";
-    els.jsonError.hidden = true;
   }
 
   function updateCountBadges() {
@@ -254,9 +260,25 @@
     });
   }
 
+  function bindSegmented(container, attrName, stateKey) {
+    container.addEventListener("click", (event) => {
+      const btn = event.target.closest(`[data-${attrName}]`);
+      const value = btn?.getAttribute(`data-${attrName}`);
+      if (!value || state[stateKey] === value) return;
+      void saveState({ [stateKey]: value }).then(() => {
+        syncSettingsInputs();
+        setTimeout(refreshStatus, 200);
+      });
+    });
+  }
+
   els.globalEnabled.addEventListener("change", () => {
     void saveState({ enabled: els.globalEnabled.checked }).then(refreshStatus);
   });
+
+  bindSegmented(els.bpModeGroup, "bp-mode", "bpMode");
+  bindSegmented(els.congestionGroup, "congestion", "congestion");
+  bindSegmented(els.biasGroup, "bias", "bias");
 
   els.statusPill.addEventListener("click", () => {
     renderStatus({ status: "connecting", port: state.port });
@@ -265,14 +287,18 @@
     }).catch(refreshStatus);
   });
 
-  els.addRuleBtn.addEventListener("click", () => openForm(null));
-  els.cancelRuleBtn.addEventListener("click", closeForm);
+  els.addRuleBtn.addEventListener("click", () => openRuleForm(null));
+  els.cancelRuleBtn.addEventListener("click", closeAllEditors);
+
+  els.rBlueChest.addEventListener("change", () => {
+    els.rHpNeeded.disabled = !els.rBlueChest.checked;
+  });
 
   els.editJsonBtn.addEventListener("click", () => {
     if (els.jsonPanel.hidden) openJsonPanel();
-    else closeJsonPanel();
+    else closeAllEditors();
   });
-  els.cancelJsonBtn.addEventListener("click", closeJsonPanel);
+  els.cancelJsonBtn.addEventListener("click", closeAllEditors);
 
   els.copyJsonBtn.addEventListener("click", () => {
     navigator.clipboard.writeText(els.jsonInput.value).then(() => {
@@ -289,7 +315,7 @@
       void saveState(patch).then(() => {
         syncSettingsInputs();
         renderRules();
-        closeJsonPanel();
+        closeAllEditors();
         setTimeout(refreshStatus, 250);
       });
     } catch (err) {
@@ -298,29 +324,21 @@
     }
   });
 
-  els.swatches.addEventListener("click", (event) => {
-    const btn = event.target.closest(".swatch");
-    if (!btn?.dataset.color) return;
-    els.fColor.value = btn.dataset.color;
-  });
-
   els.ruleForm.addEventListener("submit", (event) => {
     event.preventDefault();
     const rule = {
-      id: editingRuleId || (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
+      id: editingRuleId || (crypto.randomUUID ? crypto.randomUUID() : `rule-${Date.now()}`),
       enabled: editingRuleId
         ? (state.rules.find((r) => r.id === editingRuleId)?.enabled ?? true)
         : true,
-      name: els.fName.value.trim(),
-      boss: els.fBoss.value.trim(),
-      hpMin: M.parseOptionalNumber(els.fHpMin.value),
-      hpMax: M.parseOptionalNumber(els.fHpMax.value),
-      playersMin: M.parseOptionalNumber(els.fPlayersMin.value),
-      playersMax: M.parseOptionalNumber(els.fPlayersMax.value),
-      timeMinSec: M.parseTimeInputToSeconds(els.fTimeMin.value),
-      timeMaxSec: M.parseTimeInputToSeconds(els.fTimeMax.value),
-      bpReducedOnly: els.fBpReduced.checked,
-      color: els.fColor.value || M.DEFAULT_COLOR,
+      name: els.rName.value.trim(),
+      boss: els.rBoss.value.trim(),
+      mySpeed: els.rSpeed.value,
+      congestion: els.rCongestion.value,
+      needBlueChest: els.rBlueChest.checked,
+      hpNeeded: M.parseOptionalNumber(els.rHpNeeded.value),
+      lockHp: M.parseOptionalNumber(els.rLockHp.value),
+      canCarry: els.rCarry.checked,
     };
 
     const existing = Array.isArray(state.rules) ? state.rules : [];
@@ -329,7 +347,7 @@
       : [...existing, rule];
 
     void saveState({ rules: next }).then(() => {
-      closeForm();
+      closeAllEditors();
       renderRules();
       setTimeout(refreshStatus, 200);
     });

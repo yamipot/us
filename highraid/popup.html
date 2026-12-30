@@ -22,6 +22,35 @@
   </header>
 
   <main>
+    <section class="card global-card">
+      <div class="control-row">
+        <span class="control-label">BP-</span>
+        <div class="segmented" id="bp-mode-group" role="radiogroup" aria-label="Reduced BP mode">
+          <button type="button" class="seg-btn" data-bp-mode="ignore">Ignore</button>
+          <button type="button" class="seg-btn" data-bp-mode="prefer">Prefer</button>
+          <button type="button" class="seg-btn" data-bp-mode="only">Only</button>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <span class="control-label">Congest</span>
+        <div class="segmented" id="congestion-group" role="radiogroup" aria-label="Global congestion">
+          <button type="button" class="seg-btn" data-congestion="low">Low</button>
+          <button type="button" class="seg-btn" data-congestion="medium">Med</button>
+          <button type="button" class="seg-btn" data-congestion="high">High</button>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <span class="control-label">Bias</span>
+        <div class="segmented" id="bias-group" role="radiogroup" aria-label="Scoring bias">
+          <button type="button" class="seg-btn" data-bias="honors">Honors</button>
+          <button type="button" class="seg-btn" data-bias="balanced">Balanced</button>
+          <button type="button" class="seg-btn" data-bias="antiStall">Anti-Stall</button>
+        </div>
+      </div>
+    </section>
+
     <section class="section">
       <div class="section-head">
         <h2>Rules</h2>
@@ -43,66 +72,54 @@
 
       <label class="field">
         <span>Rule Name</span>
-        <input id="f-name" type="text" placeholder="e.g. Siete Low HP" />
+        <input id="r-name" type="text" placeholder="e.g. Siete HL / Default" />
       </label>
 
       <label class="field">
         <span>Boss Filter</span>
-        <input id="f-boss" type="text" placeholder="Keyword or /regex/ (empty = any)" />
+        <input id="r-boss" type="text" placeholder="Keyword or /regex/ (empty = all)" />
       </label>
 
       <div class="field-row">
         <label class="field">
-          <span>HP % Min</span>
-          <input id="f-hp-min" type="number" min="0" max="100" step="1" placeholder="0" />
+          <span>My Speed</span>
+          <select id="r-speed">
+            <option value="slow">Slow</option>
+            <option value="medium" selected>Medium</option>
+            <option value="fast">Fast</option>
+          </select>
         </label>
         <label class="field">
-          <span>HP % Max</span>
-          <input id="f-hp-max" type="number" min="0" max="100" step="1" placeholder="100" />
-        </label>
-      </div>
-
-      <div class="field-row">
-        <label class="field">
-          <span>Players Min</span>
-          <input id="f-players-min" type="number" min="0" max="30" step="1" placeholder="Any" />
-        </label>
-        <label class="field">
-          <span>Players Max</span>
-          <input id="f-players-max" type="number" min="0" max="30" step="1" placeholder="Any" />
+          <span>Congestion</span>
+          <select id="r-congestion">
+            <option value="global" selected>Global</option>
+            <option value="low">Low (Fast)</option>
+            <option value="medium">Medium</option>
+            <option value="high">High (Slow)</option>
+          </select>
         </label>
       </div>
 
       <div class="field-row">
         <label class="field">
-          <span>Time Left Min</span>
-          <input id="f-time-min" type="text" placeholder="min or mm:ss" />
+          <span>Line HP %</span>
+          <input id="r-hp-needed" type="number" min="0" max="100" step="1" placeholder="Auto" />
         </label>
         <label class="field">
-          <span>Time Left Max</span>
-          <input id="f-time-max" type="text" placeholder="min or mm:ss" />
+          <span>Lock HP %</span>
+          <input id="r-lock-hp" type="number" min="0" max="99" step="1" placeholder="0" />
         </label>
       </div>
 
       <div class="inline-controls">
         <label class="checkbox-label">
-          <input id="f-bp-reduced" type="checkbox" />
-          <span>Reduced BP only</span>
+          <input id="r-blue-chest" type="checkbox" checked />
+          <span>Blue chest</span>
         </label>
-        <label class="color-label">
-          <span>Color</span>
-          <input id="f-color" type="color" value="#ff3b30" />
+        <label class="checkbox-label">
+          <input id="r-carry" type="checkbox" />
+          <span>Can carry</span>
         </label>
-      </div>
-
-      <div class="swatches" id="color-swatches">
-        <button type="button" class="swatch" data-color="#ff3b30" style="--c:#ff3b30" aria-label="Red"></button>
-        <button type="button" class="swatch" data-color="#ff9500" style="--c:#ff9500" aria-label="Orange"></button>
-        <button type="button" class="swatch" data-color="#ffcc00" style="--c:#ffcc00" aria-label="Yellow"></button>
-        <button type="button" class="swatch" data-color="#34c759" style="--c:#34c759" aria-label="Green"></button>
-        <button type="button" class="swatch" data-color="#00c7be" style="--c:#00c7be" aria-label="Teal"></button>
-        <button type="button" class="swatch" data-color="#007aff" style="--c:#007aff" aria-label="Blue"></button>
-        <button type="button" class="swatch" data-color="#af52de" style="--c:#af52de" aria-label="Purple"></button>
       </div>
 
       <div class="form-actions">
@@ -139,7 +156,7 @@
             <span>Highlight CSS</span>
             <button id="reset-css-btn" class="btn-ghost" type="button">Reset</button>
           </div>
-          <textarea id="s-css" rows="6" spellcheck="false" placeholder="Leave empty for default .hr-box style"></textarea>
+          <textarea id="s-css" rows="6" spellcheck="false" placeholder="Leave empty for default .hr-box / .hr-score / .hr-star style"></textarea>
         </label>
         <button id="save-css-btn" class="btn-secondary full" type="button">Save CSS</button>
       </div>
