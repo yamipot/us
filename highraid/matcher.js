@@ -75,11 +75,10 @@
   const MY_POWER = { slow: 0.7, medium: 1.0, fast: 1.45 };
 
   // High congestion = slow-melting/stalling raids; low congestion = fast-melting raids.
-  // satKeep: fraction of DPS already-at-line players keep dealing after reaching line.
   const CONGESTION_COMP = {
-    low: { satKeep: 0.55, incFrac: 0.25, incCap: 2.0 },
-    medium: { satKeep: 0.35, incFrac: 0.1, incCap: 0.8 },
-    high: { satKeep: 0.2, incFrac: 0, incCap: 0 },
+    low: { otherMult: 1.2, incFrac: 0.2, incCap: 1.6 },
+    medium: { otherMult: 1.0, incFrac: 0.08, incCap: 0.6 },
+    high: { otherMult: 0.8, incFrac: 0, incCap: 0 },
   };
 
   function normalizeText(value) {
@@ -193,19 +192,6 @@
     return VALID_CONGESTION.has(globalCongestion) ? globalCongestion : "medium";
   }
 
-  // Exact E[max(0, threshold - X)] for X ~ Gamma(k=2, mean=meanDealt),
-  // modeling staggered join times / partial damage progress across existing players.
-  function expectedShortfall(threshold, meanDealt) {
-    if (threshold <= 0) return 0;
-    if (meanDealt <= 0) return threshold;
-    const a = (2 * threshold) / meanDealt;
-    if (a > 40) return Math.max(0, threshold - meanDealt);
-    const ea = Math.exp(-a);
-    const pUnder = 1 - (1 + a) * ea;
-    const truncMean = meanDealt * (1 - (1 + a + 0.5 * a * a) * ea);
-    return Math.max(0, threshold * pUnder - truncMean);
-  }
-
   function scoreRaid(raid, rule, baseDurationByBoss, globals = {}) {
     if (!rule || rule.enabled === false) return null;
     if (!matchesBoss(raid.name, rule.boss)) return null;
@@ -236,58 +222,50 @@
     const usableHp = Math.max(0, hpPercent - lockHp);
     const dealtHp = Math.max(0, 100 - hpPercent);
 
-    // 1. Freshness & stall risk
+    // 1. Freshness: only strongly penalize ultra-old raids (15+ min elapsed, regardless of cap)
     const bossKey = normalizeText(raid.name);
     const baseSec = baseDurationByBoss?.get(bossKey) || snapStandardDuration(raid.remainingSec);
-    const freshness = raid.remainingSec != null
-      ? Math.max(0, Math.min(1, raid.remainingSec / baseSec))
-      : 0.5;
+    const elapsedMin = raid.remainingSec != null
+      ? Math.max(0, (baseSec - raid.remainingSec) / 60)
+      : 0;
+    const oldFresh = 1 / (1 + Math.exp((elapsedMin - 15) / 3.5));
 
     let freshScore;
-    let stallMultiplier = 1;
     if (canCarry) {
       freshScore = raid.remainingSec != null && raid.remainingSec < 300
         ? 0.45
-        : 0.75 + 0.25 * freshness;
-      if (bias === "antiStall" && hpPercent > 75 && players <= 1) {
-        stallMultiplier = 0.85;
-      }
+        : 0.8 + 0.2 * oldFresh;
     } else {
-      freshScore = 0.2 + 0.8 * Math.pow(freshness, 0.75);
-      const stallFreshThreshold = bias === "antiStall" || congestion === "high" ? 0.55 : 0.45;
-      const stallHpThreshold = bias === "antiStall" ? 30 : 40;
-      if (freshness < stallFreshThreshold && hpPercent > stallHpThreshold) {
-        const floorMult = bias === "antiStall" ? 0.2 : 0.28;
-        stallMultiplier = Math.max(floorMult, freshness / stallFreshThreshold);
-      }
+      const hpWeight = Math.min(1, hpPercent / 50);
+      freshScore = 0.1 + 0.9 * (1 - hpWeight * (1 - oldFresh));
     }
     if (raid.remainingSec != null && raid.remainingSec < 120 && hpPercent > 20) {
-      stallMultiplier *= 0.25;
+      freshScore *= 0.25;
     }
 
     // 2. Clear speed & teammate momentum score (0..1)
-    const progressScore = 1 - 0.58 * (hpPercent / 100);
+    const progressScore = 1 - 0.55 * (hpPercent / 100);
     const occ = players / maxPlayers;
     let teamScore;
     if (congestion === "low") {
-      teamScore = 0.78 + 0.22 * Math.min(1, occ * 2);
+      teamScore = 0.75 + 0.25 * Math.min(1, occ * 2.2);
     } else if (congestion === "medium") {
       teamScore = canCarry
-        ? 0.74 + 0.26 * Math.min(1, occ * 2)
-        : 0.45 + 0.55 * Math.min(1, players / Math.max(2, maxPlayers * 0.45));
+        ? 0.7 + 0.3 * Math.min(1, occ * 2)
+        : 0.42 + 0.58 * Math.min(1, players / Math.max(2, maxPlayers * 0.4));
     } else if (canCarry) {
-      teamScore = 0.68 + 0.32 * Math.min(1, occ * 2);
+      teamScore = 0.65 + 0.35 * Math.min(1, occ * 2);
     } else {
-      teamScore = 0.22 + 0.78 * Math.min(1, players / Math.max(2.5, maxPlayers * 0.5));
-      if (players <= 1 && hpPercent >= 80) teamScore *= 0.62;
+      teamScore = 0.22 + 0.78 * Math.min(1, players / Math.max(2.5, maxPlayers * 0.45));
+      if (players <= 1 && hpPercent >= 80) teamScore *= 0.65;
     }
 
-    const wProg = congestion === "high" ? 0.4 : congestion === "medium" ? 0.36 : 0.28;
-    const wTeam = congestion === "high" ? 0.34 : congestion === "medium" ? 0.32 : 0.24;
+    const wProg = congestion === "high" ? 0.34 : congestion === "medium" ? 0.32 : 0.28;
+    const wTeam = congestion === "high" ? 0.34 : congestion === "medium" ? 0.32 : 0.26;
     const wFresh = 1 - wProg - wTeam;
     const clearScore = Math.max(
-      0.04,
-      Math.min(1, (wProg * progressScore + wTeam * teamScore + wFresh * freshScore) * stallMultiplier)
+      0.05,
+      Math.min(1, wProg * progressScore + wTeam * teamScore + wFresh * freshScore)
     );
 
     // 3. Smooth goal-attainment probability (no hard HP cutoff)
@@ -302,29 +280,25 @@
         ? hpNeeded
         : Math.max(8, Math.min(22, 110 / maxPlayers));
 
-      // Time (in avg-player HP units) for you to reach targetLine
-      const myTime = targetLine / myPower;
-      const meanDealt = players > 0 ? dealtHp / players : 0;
-
-      // Existing players follow Gamma(2, mean=meanDealt): push at 1.0 until line, then satKeep
-      const expMinRT =
-        expectedShortfall(targetLine, meanDealt) -
-        expectedShortfall(targetLine - myTime, meanDealt);
-      const expOtherDamage = compCfg.satKeep * myTime + (1 - compCfg.satKeep) * expMinRT;
+      // Simple estimate: each existing player still deals ~half a line (or more if boss barely took damage)
+      const avgDealt = players > 0 ? dealtHp / players : 0;
+      const perPlayerRemain = Math.max(0.5 * targetLine, targetLine - avgDealt);
+      const otherDamage = players * perPlayerRemain * (compCfg.otherMult / myPower);
 
       const openSlots = Math.max(0, maxPlayers - players - 1);
-      const incomingOthers = Math.min(openSlots * compCfg.incFrac, compCfg.incCap);
-      const expIncomingDamage = incomingOthers * Math.min(targetLine, myTime * 0.65);
+      const incomingOthers = Math.min(openSlots * compCfg.incFrac * oldFresh, compCfg.incCap);
+      const incomingDamage = incomingOthers * (0.5 * targetLine / myPower);
 
-      const totalHpNeeded = targetLine + players * expOtherDamage + expIncomingDamage;
+      const totalHpNeeded = targetLine + otherDamage + incomingDamage;
       const r = usableHp / Math.max(1, totalHpNeeded);
-      const rk = r <= 0 ? 0 : Math.pow(r, 4.2);
+      const rk = r <= 0 ? 0 : Math.pow(r, 5.5);
       pGoal = rk / (rk + 1);
 
-      alpha = bias === "honors" ? 0.82 : bias === "antiStall" ? 0.58 : 0.7;
+      alpha = bias === "honors" ? 0.78 : bias === "antiStall" ? 0.54 : 0.66;
     }
 
-    const utility = pGoal <= 0 ? 0 : Math.pow(pGoal, alpha) * Math.pow(clearScore, 1 - alpha);
+    const oldPenaltyMult = canCarry ? 1 : 0.45 + 0.55 * freshScore;
+    const utility = pGoal <= 0 ? 0 : Math.pow(pGoal, alpha) * Math.pow(clearScore, 1 - alpha) * oldPenaltyMult;
 
     let rawScore;
     if (bpMode === "prefer") {
