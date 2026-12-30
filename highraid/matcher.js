@@ -71,30 +71,15 @@
   const VALID_BP_MODES = new Set(["ignore", "prefer", "only"]);
   const VALID_BIASES = new Set(["honors", "balanced", "antiStall"]);
 
-  // High congestion = slow-melting/stalling raids (prefer lower HP & closer to finish).
-  // Low congestion = fast-melting raids (need higher HP buffer to hit line before boss dies).
-  const HP_PARAMS = {
-    fast: {
-      high: { floor: 5, ideal: 35, spread: 32 },
-      medium: { floor: 10, ideal: 50, spread: 30 },
-      low: { floor: 18, ideal: 72, spread: 28 },
-    },
-    medium: {
-      high: { floor: 10, ideal: 48, spread: 30 },
-      medium: { floor: 18, ideal: 65, spread: 28 },
-      low: { floor: 30, ideal: 82, spread: 24 },
-    },
-    slow: {
-      high: { floor: 18, ideal: 62, spread: 28 },
-      medium: { floor: 30, ideal: 78, spread: 24 },
-      low: { floor: 45, ideal: 92, spread: 20 },
-    },
-  };
+  // Relative DPS pace of the user compared to an average active player in the room.
+  const MY_POWER = { slow: 0.7, medium: 1.0, fast: 1.45 };
 
-  const HP_NEEDED_BUFFER = {
-    fast: { high: 1.25, medium: 1.5, low: 1.9 },
-    medium: { high: 1.45, medium: 1.8, low: 2.3 },
-    slow: { high: 1.7, medium: 2.2, low: 2.8 },
+  // High congestion = slow-melting/stalling raids; low congestion = fast-melting raids.
+  // satKeep: fraction of DPS already-at-line players keep dealing after reaching line.
+  const CONGESTION_COMP = {
+    low: { satKeep: 0.55, incFrac: 0.25, incCap: 2.0 },
+    medium: { satKeep: 0.35, incFrac: 0.1, incCap: 0.8 },
+    high: { satKeep: 0.2, incFrac: 0, incCap: 0 },
   };
 
   function normalizeText(value) {
@@ -159,11 +144,6 @@
     return null;
   }
 
-  function gaussian(value, ideal, spread) {
-    const z = (value - ideal) / spread;
-    return Math.exp(-0.5 * z * z);
-  }
-
   function snapStandardDuration(maxRemainingSec) {
     if (!Number.isFinite(maxRemainingSec) || maxRemainingSec <= 0) return 1800;
     if (maxRemainingSec <= 1800) return 1800;
@@ -213,6 +193,19 @@
     return VALID_CONGESTION.has(globalCongestion) ? globalCongestion : "medium";
   }
 
+  // Exact E[max(0, threshold - X)] for X ~ Gamma(k=2, mean=meanDealt),
+  // modeling staggered join times / partial damage progress across existing players.
+  function expectedShortfall(threshold, meanDealt) {
+    if (threshold <= 0) return 0;
+    if (meanDealt <= 0) return threshold;
+    const a = (2 * threshold) / meanDealt;
+    if (a > 40) return Math.max(0, threshold - meanDealt);
+    const ea = Math.exp(-a);
+    const pUnder = 1 - (1 + a) * ea;
+    const truncMean = meanDealt * (1 - (1 + a + 0.5 * a * a) * ea);
+    return Math.max(0, threshold * pUnder - truncMean);
+  }
+
   function scoreRaid(raid, rule, baseDurationByBoss, globals = {}) {
     if (!rule || rule.enabled === false) return null;
     if (!matchesBoss(raid.name, rule.boss)) return null;
@@ -224,9 +217,6 @@
       return null;
     }
     if (raid.hpPercent != null && raid.hpPercent <= 0) return null;
-    if (raid.remainingSec != null && raid.remainingSec < 120 && (raid.hpPercent == null || raid.hpPercent > 20)) {
-      return null;
-    }
 
     const mySpeed = VALID_SPEEDS.has(rule.mySpeed) ? rule.mySpeed : "medium";
     const congestion = resolveCongestion(rule.congestion, globals.congestion);
@@ -238,73 +228,15 @@
     const hpNeededRaw = parseOptionalNumber(rule.hpNeeded);
     const hpNeeded = hpNeededRaw !== null && hpNeededRaw > 0 ? Math.min(100, hpNeededRaw) : null;
 
-    const maxUsable = Math.max(1, 100 - lockHp);
-    const usableHp = raid.hpPercent != null ? raid.hpPercent - lockHp : null;
+    const compCfg = CONGESTION_COMP[congestion];
+    const myPower = MY_POWER[mySpeed];
+    const maxPlayers = raid.maxPlayers != null && raid.maxPlayers > 0 ? raid.maxPlayers : 6;
+    const players = raid.players != null ? Math.max(0, raid.players) : 1;
+    const hpPercent = raid.hpPercent != null ? Math.max(0, Math.min(100, raid.hpPercent)) : 50;
+    const usableHp = Math.max(0, hpPercent - lockHp);
+    const dealtHp = Math.max(0, 100 - hpPercent);
 
-    if (usableHp !== null && usableHp <= 0) return null;
-
-    // Slight bias shifts: honors wants safer HP & less competition; antiStall wants faster clears & active push.
-    const hpBiasShift = bias === "honors" ? 10 : bias === "antiStall" ? -10 : 0;
-    const bufferBiasDelta = bias === "honors" ? 0.25 : bias === "antiStall" ? -0.15 : 0;
-    const occBiasShift = bias === "honors" ? -0.1 : bias === "antiStall" ? 0.12 : 0;
-
-    const hpCfg = HP_PARAMS[mySpeed][congestion];
-    let hpScore = 0.5;
-    let tightLinePenalty = 1;
-
-    if (!needBlueChest) {
-      // Fast-melting (low congestion) needs a slightly higher entry floor so the boss doesn't die during load.
-      const entryFloor = congestion === "low" ? 6 : congestion === "medium" ? 3 : 1;
-      if (usableHp !== null) {
-        if (usableHp < entryFloor) return null;
-        const baseIdeal = congestion === "low" ? 18 : 10;
-        const idealEntry = Math.max(entryFloor, Math.min(maxUsable, baseIdeal + (bias === "honors" ? 6 : bias === "antiStall" ? -3 : 0)));
-        hpScore = usableHp <= idealEntry
-          ? 0.8 + 0.2 * ((usableHp - entryFloor) / Math.max(1, idealEntry - entryFloor))
-          : 0.45 + 0.55 * (1 - (usableHp - idealEntry) / Math.max(1, maxUsable - idealEntry));
-      }
-    } else if (hpNeeded !== null) {
-      if (usableHp !== null) {
-        const minFactor = bias === "honors" ? 0.8 : 0.7;
-        if (usableHp < hpNeeded * minFactor) return null;
-        const buffer = Math.max(1.1, HP_NEEDED_BUFFER[mySpeed][congestion] + bufferBiasDelta);
-        const idealUsable = Math.min(maxUsable, Math.max(hpNeeded, hpNeeded * buffer));
-        const spread = Math.max(18, Math.min(35, idealUsable * 0.65));
-        hpScore = gaussian(usableHp, idealUsable, spread);
-        if (usableHp < hpNeeded) {
-          tightLinePenalty = Math.max(0.25, (usableHp - hpNeeded * minFactor) / (hpNeeded * (1 - minFactor)));
-        }
-      }
-    } else if (usableHp !== null) {
-      const scaledFloor = Math.min(maxUsable * 0.85, hpCfg.floor + (bias === "honors" ? 5 : 0));
-      if (usableHp < scaledFloor) return null;
-      const rawIdeal = Math.max(scaledFloor, Math.min(100, hpCfg.ideal + hpBiasShift));
-      const idealUsable = Math.min(maxUsable, (rawIdeal / 100) * maxUsable);
-      hpScore = gaussian(usableHp, idealUsable, hpCfg.spread);
-    }
-
-    let occScore = 0.6;
-    if (raid.players != null && raid.maxPlayers != null && raid.maxPlayers > 0) {
-      const occ = raid.players / raid.maxPlayers;
-      if (congestion === "low") {
-        // Fast-melting raids: enter early while uncrowded; penalize nearly-full rooms.
-        const idealOcc = Math.max(0.12, Math.min(0.65, 0.25 + occBiasShift));
-        occScore = gaussian(occ, idealOcc, 0.32);
-        if (occ >= 0.8) occScore *= bias === "honors" ? 0.4 : 0.6;
-      } else if (congestion === "medium") {
-        const idealOcc = Math.max(0.18, Math.min(0.72, 0.42 + occBiasShift));
-        occScore = gaussian(occ, idealOcc, 0.38);
-      } else {
-        // High congestion (slow/stalling raids): prefer rooms with teammates already pushing.
-        const baseIdeal = canCarry ? 0.4 : 0.58;
-        const idealOcc = Math.max(0.2, Math.min(0.8, baseIdeal + occBiasShift));
-        occScore = gaussian(occ, idealOcc, canCarry ? 0.5 : 0.38);
-        if (!canCarry && raid.players <= 1 && (raid.hpPercent == null || raid.hpPercent >= 80)) {
-          occScore *= bias === "antiStall" ? 0.3 : 0.45;
-        }
-      }
-    }
-
+    // 1. Freshness & stall risk
     const bossKey = normalizeText(raid.name);
     const baseSec = baseDurationByBoss?.get(bossKey) || snapStandardDuration(raid.remainingSec);
     const freshness = raid.remainingSec != null
@@ -317,63 +249,92 @@
       freshScore = raid.remainingSec != null && raid.remainingSec < 300
         ? 0.45
         : 0.75 + 0.25 * freshness;
-      if (bias === "antiStall" && raid.hpPercent != null && raid.hpPercent > 75 && raid.players != null && raid.players <= 1) {
-        stallMultiplier = 0.82;
+      if (bias === "antiStall" && hpPercent > 75 && players <= 1) {
+        stallMultiplier = 0.85;
       }
     } else {
       freshScore = 0.2 + 0.8 * Math.pow(freshness, 0.75);
       const stallFreshThreshold = bias === "antiStall" || congestion === "high" ? 0.55 : 0.45;
       const stallHpThreshold = bias === "antiStall" ? 30 : 40;
-      if (freshness < stallFreshThreshold && (raid.hpPercent == null || raid.hpPercent > stallHpThreshold)) {
-        const floorMult = bias === "antiStall" ? 0.15 : 0.22;
+      if (freshness < stallFreshThreshold && hpPercent > stallHpThreshold) {
+        const floorMult = bias === "antiStall" ? 0.2 : 0.28;
         stallMultiplier = Math.max(floorMult, freshness / stallFreshThreshold);
       }
     }
+    if (raid.remainingSec != null && raid.remainingSec < 120 && hpPercent > 20) {
+      stallMultiplier *= 0.25;
+    }
 
-    let wHp;
-    let wOcc;
-    let wFresh;
-    if (!needBlueChest) {
-      wHp = 0.35;
-      wOcc = 0.35;
-      wFresh = 0.3;
-    } else if (congestion === "low") {
-      wHp = 0.38;
-      wOcc = 0.34;
-      wFresh = 0.28;
+    // 2. Clear speed & teammate momentum score (0..1)
+    const progressScore = 1 - 0.58 * (hpPercent / 100);
+    const occ = players / maxPlayers;
+    let teamScore;
+    if (congestion === "low") {
+      teamScore = 0.78 + 0.22 * Math.min(1, occ * 2);
     } else if (congestion === "medium") {
-      wHp = 0.44;
-      wOcc = 0.28;
-      wFresh = 0.28;
+      teamScore = canCarry
+        ? 0.74 + 0.26 * Math.min(1, occ * 2)
+        : 0.45 + 0.55 * Math.min(1, players / Math.max(2, maxPlayers * 0.45));
     } else if (canCarry) {
-      wHp = 0.62;
-      wOcc = 0.26;
-      wFresh = 0.12;
+      teamScore = 0.68 + 0.32 * Math.min(1, occ * 2);
     } else {
-      wHp = 0.5;
-      wOcc = 0.26;
-      wFresh = 0.24;
+      teamScore = 0.22 + 0.78 * Math.min(1, players / Math.max(2.5, maxPlayers * 0.5));
+      if (players <= 1 && hpPercent >= 80) teamScore *= 0.62;
     }
 
-    if (bias === "honors") {
-      wHp += 0.08;
-      wFresh = Math.max(0.08, wFresh - 0.08);
-    } else if (bias === "antiStall") {
-      wFresh += 0.06;
-      wOcc += 0.04;
-      wHp = Math.max(0.2, wHp - 0.1);
+    const wProg = congestion === "high" ? 0.4 : congestion === "medium" ? 0.36 : 0.28;
+    const wTeam = congestion === "high" ? 0.34 : congestion === "medium" ? 0.32 : 0.24;
+    const wFresh = 1 - wProg - wTeam;
+    const clearScore = Math.max(
+      0.04,
+      Math.min(1, (wProg * progressScore + wTeam * teamScore + wFresh * freshScore) * stallMultiplier)
+    );
+
+    // 3. Smooth goal-attainment probability (no hard HP cutoff)
+    let pGoal;
+    let alpha;
+    if (!needBlueChest) {
+      const entryScale = congestion === "low" ? 8 : congestion === "medium" ? 4 : 1.5;
+      pGoal = usableHp <= 0 ? 0 : (usableHp * usableHp) / (usableHp * usableHp + entryScale * entryScale);
+      alpha = bias === "honors" ? 0.55 : bias === "antiStall" ? 0.35 : 0.45;
+    } else {
+      const targetLine = hpNeeded !== null
+        ? hpNeeded
+        : Math.max(8, Math.min(22, 110 / maxPlayers));
+
+      // Time (in avg-player HP units) for you to reach targetLine
+      const myTime = targetLine / myPower;
+      const meanDealt = players > 0 ? dealtHp / players : 0;
+
+      // Existing players follow Gamma(2, mean=meanDealt): push at 1.0 until line, then satKeep
+      const expMinRT =
+        expectedShortfall(targetLine, meanDealt) -
+        expectedShortfall(targetLine - myTime, meanDealt);
+      const expOtherDamage = compCfg.satKeep * myTime + (1 - compCfg.satKeep) * expMinRT;
+
+      const openSlots = Math.max(0, maxPlayers - players - 1);
+      const incomingOthers = Math.min(openSlots * compCfg.incFrac, compCfg.incCap);
+      const expIncomingDamage = incomingOthers * Math.min(targetLine, myTime * 0.65);
+
+      const totalHpNeeded = targetLine + players * expOtherDamage + expIncomingDamage;
+      const r = usableHp / Math.max(1, totalHpNeeded);
+      const rk = r <= 0 ? 0 : Math.pow(r, 4.2);
+      pGoal = rk / (rk + 1);
+
+      alpha = bias === "honors" ? 0.82 : bias === "antiStall" ? 0.58 : 0.7;
     }
 
-    const base = wHp * hpScore + wOcc * occScore + wFresh * freshScore;
+    const utility = pGoal <= 0 ? 0 : Math.pow(pGoal, alpha) * Math.pow(clearScore, 1 - alpha);
+
     let rawScore;
     if (bpMode === "prefer") {
-      const bonus = congestion === "high" ? 16 : 12;
-      rawScore = base * (100 - bonus) + (raid.bpReduced ? bonus : 0);
+      const bonus = congestion === "high" ? 12 : 10;
+      rawScore = utility * (100 - bonus) + (raid.bpReduced ? bonus * Math.pow(pGoal, 0.5) : 0);
     } else {
-      rawScore = base * 100;
+      rawScore = utility * 100;
     }
 
-    const score = Math.max(0, Math.min(100, Math.round(rawScore * stallMultiplier * tightLinePenalty)));
+    const score = Math.max(0, Math.min(100, Math.round(rawScore)));
     return { score, color: scoreToColor(score) };
   }
 

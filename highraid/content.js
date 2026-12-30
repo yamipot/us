@@ -16,7 +16,11 @@
   }
 
   function isAssistPage() {
-    return location.hash.startsWith("#quest/assist");
+    const hash = location.hash.split("?")[0].replace(/\/+$/, "");
+    if (hash === "#quest/assist/unclaimed" || hash.startsWith("#quest/assist/unclaimed/")) {
+      return false;
+    }
+    return hash === "#quest/assist" || hash.startsWith("#quest/assist/");
   }
 
   function hasBlockingPopup() {
@@ -71,6 +75,8 @@
     const entries = [];
     for (let i = 0; i < cards.length; i++) {
       const el = cards[i];
+      if (el.closest('[id*="unclaimed"], [class*="unclaimed"]')) continue;
+      if (!el.querySelector(".prt-raid-gauge-inner")) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) continue;
       entries.push({ rect, raid: readRaidCard(el, i) });
