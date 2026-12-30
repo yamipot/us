@@ -14,12 +14,17 @@ pub struct TargetPlacement {
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use std::os::windows::ffi::OsStrExt;
     use super::{PhysicalRect, TargetPlacement};
     use crate::protocol::{TargetInfo, ViewportInfo};
     use tauri::WebviewWindow;
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT};
+    use windows::core::{w, BOOL};
+    use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow,
@@ -346,6 +351,46 @@ mod imp {
         *currently_visible = false;
         Ok(())
     }
+
+    pub fn sync_auto_start(enabled: bool) {
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                None,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return;
+        }
+
+        if enabled {
+            if let Ok(exe) = std::env::current_exe() {
+                let mut wide: Vec<u16> = Vec::new();
+                wide.push('"' as u16);
+                wide.extend(exe.as_os_str().encode_wide());
+                wide.push('"' as u16);
+                wide.push(0);
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)
+                };
+                unsafe {
+                    let _ = RegSetValueExW(hkey, w!("OverlayDisplay"), None, REG_SZ, Some(bytes));
+                }
+            }
+        } else {
+            unsafe {
+                let _ = RegDeleteValueW(hkey, w!("OverlayDisplay"));
+            }
+        }
+
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -383,9 +428,10 @@ mod imp {
     ) -> Result<(), String> {
         Ok(())
     }
+    pub fn sync_auto_start(_enabled: bool) {}
 }
 
 pub use imp::{
     configure_click_through, find_target_placement, hide_overlay, refresh_owner_viewport,
-    show_over_target,
+    show_over_target, sync_auto_start,
 };

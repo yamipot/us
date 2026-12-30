@@ -20,16 +20,33 @@ use crate::protocol::{ClientMessage, FrontendLayer, FrontendSnapshot, TargetInfo
 use crate::server::{run_ws_server, ServerEvent};
 use crate::win32::{
     configure_click_through, find_target_placement, hide_overlay, refresh_owner_viewport,
-    show_over_target, PhysicalRect, TargetPlacement,
+    show_over_target, sync_auto_start, PhysicalRect, TargetPlacement,
 };
 
 const DEFAULT_PORT: u16 = 17320;
 const OVERLAY_LABEL: &str = "overlay";
 const CONFIG_FILE_NAME: &str = "overlaydisplay.json";
 
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct AppConfig {
+    #[serde(default = "default_port")]
     port: u16,
+    #[serde(default)]
+    auto_start: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            auto_start: false,
+        }
+    }
 }
 
 fn config_file_path() -> Option<PathBuf> {
@@ -39,22 +56,46 @@ fn config_file_path() -> Option<PathBuf> {
         .map(|dir| dir.join(CONFIG_FILE_NAME))
 }
 
-fn load_or_create_config_port() -> Option<u16> {
-    let path = config_file_path()?;
+fn load_or_create_config() -> AppConfig {
+    let Some(path) = config_file_path() else {
+        return AppConfig::default();
+    };
     if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&content) {
-            if cfg.port >= 1024 {
-                return Some(cfg.port);
+        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
+            if cfg.port < 1024 {
+                cfg.port = DEFAULT_PORT;
             }
+            return cfg;
         }
-        return None;
+        return AppConfig::default();
     }
 
-    let default_cfg = AppConfig { port: DEFAULT_PORT };
+    let default_cfg = AppConfig::default();
     if let Ok(json) = serde_json::to_string_pretty(&default_cfg) {
         let _ = fs::write(&path, format!("{json}\n"));
     }
-    Some(DEFAULT_PORT)
+    default_cfg
+}
+
+fn resolve_port(config_port: u16) -> u16 {
+    let args: Vec<String> = std::env::args().collect();
+    for i in 0..args.len() {
+        if args[i] == "--port" {
+            if let Some(p) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
+                return p;
+            }
+        } else if let Some(rest) = args[i].strip_prefix("--port=") {
+            if let Ok(p) = rest.parse::<u16>() {
+                return p;
+            }
+        }
+    }
+    if let Ok(val) = std::env::var("OVERLAYDISPLAY_PORT") {
+        if let Ok(p) = val.parse::<u16>() {
+            return p;
+        }
+    }
+    config_port
 }
 
 #[derive(Clone, Debug)]
@@ -74,30 +115,6 @@ struct SharedState {
     current_owner: Option<isize>,
     current_rect: Option<PhysicalRect>,
     currently_visible: bool,
-}
-
-fn parse_port() -> u16 {
-    let args: Vec<String> = std::env::args().collect();
-    for i in 0..args.len() {
-        if args[i] == "--port" {
-            if let Some(p) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
-                return p;
-            }
-        } else if let Some(rest) = args[i].strip_prefix("--port=") {
-            if let Ok(p) = rest.parse::<u16>() {
-                return p;
-            }
-        }
-    }
-    if let Ok(val) = std::env::var("OVERLAYDISPLAY_PORT") {
-        if let Ok(p) = val.parse::<u16>() {
-            return p;
-        }
-    }
-    if let Some(p) = load_or_create_config_port() {
-        return p;
-    }
-    DEFAULT_PORT
 }
 
 #[tauri::command]
@@ -204,7 +221,9 @@ fn sync_overlay(app: &AppHandle, shared: &Arc<Mutex<SharedState>>, force_find_wi
 }
 
 pub fn run() {
-    let port = parse_port();
+    let config = load_or_create_config();
+    sync_auto_start(config.auto_start);
+    let port = resolve_port(config.port);
     let shared = Arc::new(Mutex::new(SharedState::default()));
     let wake_tracker = Arc::new(Notify::new());
 
